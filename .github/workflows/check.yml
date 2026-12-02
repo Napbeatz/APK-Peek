@@ -1,0 +1,55 @@
+name: فحص سريع (بدون نشر)
+
+# يشتغل على أي فرع غير main: نفس فحوصات البناء بدون ما ينشر أي إصدار.
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SAMPLE_URL: https://github.com/TeamNewPipe/NewPipe/releases/download/v0.27.6/NewPipe_v0.27.6.apk
+
+jobs:
+  web:
+    name: الواجهة والمحرك
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - run: node scripts/version.mjs
+      - run: for f in src/js/*.js scripts/*.mjs tests/*.mjs; do node --check "$f"; done
+      - run: npm ci --no-audit --no-fund
+      - run: npm run vendor
+      - run: node tests/smoke.mjs
+      - name: قارئ ملفات APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/samples"
+          curl -fsSL -o "$RUNNER_TEMP/samples/sample.apk" "$SAMPLE_URL" || true
+          APKPEEK_SAMPLES="$RUNNER_TEMP/samples" cargo test --release --manifest-path core/Cargo.toml
+
+  explorer:
+    name: إضافة المستكشف على ويندوز
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/sample.apk" "$SAMPLE_URL" || true
+          if [ -f "$RUNNER_TEMP/sample.apk" ]; then export APKPEEK_SAMPLE="$(cygpath -w "$RUNNER_TEMP/sample.apk")"; fi
+          cargo test --release --manifest-path shell/Cargo.toml -- --nocapture

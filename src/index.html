@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>APK Peek</title>
+<link rel="icon" href="img/logo.png">
+<link rel="stylesheet" href="vendor/fonts.css">
+<link rel="stylesheet" href="css/app.css">
+<script src="js/look.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="img/logo.png" alt=""><div><b>APK Peek</b><small data-t="tagline"></small></div></div>
+  <label class="search"><span data-ic="search"></span><input id="q" type="search" autocomplete="off" spellcheck="false" data-tp="search"></label>
+  <div class="top-btns">
+    <button id="btnFiles" class="btn sm"><span data-ic="file-plus"></span><span data-t="openFiles"></span></button>
+    <button id="btnFolder" class="btn sm"><span data-ic="folder-open"></span><span data-t="openFolder"></span></button>
+    <button id="btnSettings" class="icon-btn" data-tt="settings"><span data-ic="settings"></span></button>
+  </div>
+  <div class="winctl" id="winctl">
+    <button data-w="min" data-tt="winMin"><svg viewBox="0 0 10 10"><path d="M0 5.5h10"/></svg></button>
+    <button data-w="max" data-tt="winMax"><svg viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" rx="1"/></svg></button>
+    <button data-w="close" class="close" data-tt="winClose"><svg viewBox="0 0 10 10"><path d="M.5.5l9 9M9.5.5l-9 9"/></svg></button>
+  </div>
+</header>
+<div id="updBar" class="upd" hidden>
+  <span class="upd-dot"></span><b id="updTitle"></b>
+  <span class="grow"></span>
+  <button id="updNow" class="btn sm primary" data-t="updNow"></button>
+  <button id="updLater" class="btn sm ghost" data-t="updLater"></button>
+</div>
+
+<div id="bar" class="bar" hidden>
+  <div class="src"><span data-ic="folder"></span><b id="srcName"></b><span id="srcCount" class="muted"></span>
+    <label class="tgl" id="deepWrap" hidden><input type="checkbox" id="deep"><span data-t="subfolders"></span></label></div>
+  <div class="filters" id="filters" role="tablist"></div>
+  <span class="grow"></span>
+  <label class="sel"><span data-ic="arrow-down-wide-narrow"></span><select id="sort" data-tt="sortBy"></select></label>
+  <div class="segx" id="viewSeg">
+    <button data-view="grid" data-tt="vGrid"><span data-ic="layout-grid"></span></button>
+    <button data-view="list" data-tt="vList"><span data-ic="list"></span></button>
+  </div>
+  <button id="btnRename" class="btn sm" data-tt="rename"><span data-ic="text-cursor-input"></span><span data-t="rename"></span></button>
+  <button id="btnExport" class="btn sm" data-tt="exportIcons"><span data-ic="images"></span><span data-t="exportIcons"></span></button>
+  <button id="btnClear" class="icon-btn sm" data-tt="closeAll"><span data-ic="x"></span></button>
+</div>
+<div id="progress" class="progress" hidden><i></i><span></span></div>
+
+<main class="main">
+  <section id="home" class="home">
+    <div id="drop" class="drop-home">
+      <img src="img/apk-file.png" alt="">
+      <h2 data-t="emptyTitle"></h2>
+      <p class="muted" data-t="emptySub"></p>
+      <div class="row center">
+        <button id="homeFiles" class="btn primary"><span data-ic="file-plus"></span><span data-t="openFiles"></span></button>
+        <button id="homeFolder" class="btn"><span data-ic="folder-open"></span><span data-t="openFolder"></span></button>
+      </div>
+      <p class="tip"><span data-ic="sparkles"></span><span data-t="emptyExplorer"></span></p>
+      <p id="webNote" class="note" data-t="webNote" hidden></p>
+    </div>
+  </section>
+  <section id="gallery" class="gallery" hidden>
+    <div id="grid" class="grid"></div>
+    <div id="none" class="empty" hidden><span data-ic="search-x"></span><p data-t="noMatch"></p></div>
+  </section>
+  <aside id="panel" class="panel" hidden></aside>
+</main>
+
+<footer id="foot" class="foot"></footer>
+<div id="dragCover" class="drag-cover"><div><span data-ic="download"></span><b data-t="dropHere"></b></div></div>
+<div id="ctx" class="ctx" role="menu" hidden></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="modal" class="modal" hidden><div class="modal-card" role="dialog" aria-modal="true">
+  <div class="m-head"><h3 id="mTitle"></h3><button id="mX" class="m-x" data-tt="close"><span data-ic="x"></span></button></div><div id="mBody" class="m-body"></div><div id="mBtns" class="m-btns"></div></div></div>
+
+<script src="vendor/glyphs.js"></script>
+<script src="js/i18n.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

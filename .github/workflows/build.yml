@@ -1,0 +1,250 @@
+name: بناء APK Peek ونشره
+
+# يشتغل كل ما ترفع تعديلات على main، أو يدويًا من تبويب Actions (Run workflow).
+# الترتيب: فحص الواجهة والمحرك ← فحص إضافة المستكشف على ويندوز ← بناء نسختين (x64 و ARM64) ← نشر التحديث التلقائي.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'core/**'
+      - 'shell/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'app-icon.png'
+      - 'changelogs/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+# لو رفعت أكثر من مرة ورا بعض، يُلغى البناء القديم ويكمل الأحدث
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # تطبيق مفتوح المصدر نجرّب عليه المحرك وإضافة المستكشف (ما ينحفظ في المستودع)
+  SAMPLE_URL: https://github.com/TeamNewPipe/NewPipe/releases/download/v0.27.6/NewPipe_v0.27.6.apk
+
+jobs:
+  test:
+    name: فحص الواجهة والمحرك
+    runs-on: ubuntu-latest
+    steps:
+      - name: جلب الملفات
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: تجهيز Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - name: تجهيز Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: التحقق من توحّد رقم الإصدار
+        run: node scripts/version.mjs
+
+      - name: فحص كود الواجهة
+        run: for f in src/js/*.js scripts/*.mjs tests/*.mjs; do node --check "$f"; done
+
+      - name: تثبيت الأدوات
+        run: npm ci --no-audit --no-fund
+
+      - name: تجهيز الرموز والخط
+        run: npm run vendor
+
+      - name: تجربة الواجهة في Chrome
+        run: node tests/smoke.mjs
+
+      - name: فحص قارئ ملفات APK (ومعه ملفات تالفة)
+        run: |
+          mkdir -p "$RUNNER_TEMP/samples"
+          curl -fsSL -o "$RUNNER_TEMP/samples/sample.apk" "$SAMPLE_URL" || echo "::warning::ما قدرنا ننزّل ملف التجربة — الفحص يكمل بدونه."
+          APKPEEK_SAMPLES="$RUNNER_TEMP/samples" cargo test --release --manifest-path core/Cargo.toml
+
+  explorer:
+    name: فحص إضافة المستكشف على ويندوز
+    runs-on: windows-latest
+    steps:
+      - name: جلب الملفات
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: تجهيز Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: أيقونة وتلميح ومعاينة من ملف حقيقي، وأيقونة بديلة لملف تالف
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/sample.apk" "$SAMPLE_URL" || true
+          if [ -f "$RUNNER_TEMP/sample.apk" ]; then export APKPEEK_SAMPLE="$(cygpath -w "$RUNNER_TEMP/sample.apk")"; fi
+          cargo test --release --manifest-path shell/Cargo.toml -- --nocapture
+
+  prepare:
+    name: تجهيز صفحة الإصدار
+    needs: [test, explorer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      build: ${{ steps.gate.outputs.build }}
+    steps:
+      - name: جلب الملفات
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: قراءة رقم الإصدار
+        id: ver
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      # لو الإصدار منشور من قبل وفيه النسختين، ما نعيد بناءه (التشغيل اليدوي يبني دائمًا)
+      - name: هل هذا إصدار جديد؟
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          ASSETS=$(gh release view "v$V" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if echo "$ASSETS" | grep -q '_x64-setup\.exe$' && echo "$ASSETS" | grep -q '_arm64-setup\.exe$'; then
+            echo "::notice::الإصدار v$V منشور من قبل — ارفع رقم الإصدار عشان يُبنى إصدار جديد."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: ملاحظات الإصدار
+        if: steps.gate.outputs.build == 'true'
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          F="changelogs/apk-peek-v$V-CHANGELOG.md"
+          if [ -f "$F" ]; then cp "$F" release-notes.md; else printf '# APK Peek v%s\n' "$V" > release-notes.md; fi
+          printf '\n\n---\n📥 **التثبيت / Install:** نزّل `APKPeek_%s_x64-setup.exe` لأغلب الأجهزة، أو `APKPeek_%s_arm64-setup.exe` لأجهزة ARM (مثل Snapdragon). البرنامج يحدّث نفسه بعدها.\n' "$V" "$V" >> release-notes.md
+
+      - name: إنشاء صفحة الإصدار
+        if: steps.gate.outputs.build == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: APK Peek v${{ steps.ver.outputs.version }}
+          body_path: release-notes.md
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+
+  windows:
+    name: نسخة ويندوز (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          # نسخة أصلية لأجهزة ARM: إضافة المستكشف لازم تكون بنفس نوع المعالج
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - name: جلب الملفات
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: تجهيز Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - name: تجهيز Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: تثبيت الأدوات
+        run: npm ci --no-audit --no-fund
+      - name: تجهيز الرموز والخط للعمل بدون إنترنت
+        run: npm run vendor
+      - name: توليد أيقونات البرنامج
+        run: npm run icon
+
+      - name: بناء إضافة المستكشف
+        shell: bash
+        run: |
+          cargo build --release --manifest-path shell/Cargo.toml --target ${{ matrix.target }}
+          mkdir -p shell/dist
+          cp shell/target/${{ matrix.target }}/release/apkpeek_shell.dll shell/dist/apkpeek_shell.dll
+
+      - name: بناء ملف التثبيت
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npx tauri build --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          else
+            echo "::warning::مفتاح التحديث التلقائي (TAURI_SIGNING_PRIVATE_KEY) مو موجود — البرنامج ينبني بدون تحديث تلقائي."
+            npx tauri build --target ${{ matrix.target }}
+          fi
+
+      - name: تسمية ملف التثبيت
+        shell: bash
+        env:
+          V: ${{ needs.prepare.outputs.version }}
+        run: |
+          DIR=src-tauri/target/${{ matrix.target }}/release/bundle/nsis
+          EXE=$(ls "$DIR"/*-setup.exe | head -n 1)
+          mkdir -p out
+          cp "$EXE" "out/APKPeek_${V}_${{ matrix.arch }}-setup.exe"
+          if [ -f "$EXE.sig" ]; then cp "$EXE.sig" "out/APKPeek_${V}_${{ matrix.arch }}-setup.exe.sig"; fi
+          ls -la out
+
+      - name: رفع ملف التثبيت لصفحة الإصدار
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: v${{ needs.prepare.outputs.version }}
+          files: out/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
+
+  # التحديث التلقائي: latest.json في نفس صفحة الإصدار
+  publish:
+    name: نشر الإصدار والتحديث التلقائي
+    needs: [prepare, windows]
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: جلب الملفات
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: النشر
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p pub && cd pub
+          gh release download "v$V" --repo "$GITHUB_REPOSITORY" --pattern '*-setup.exe.sig' || true
+          if ls *.sig >/dev/null 2>&1; then
+            node -e '
+              const fs = require("fs");
+              const [v, repo, notesFile] = process.argv.slice(1);
+              const url = (a) => `https://github.com/${repo}/releases/download/v${v}/APKPeek_${v}_${a}-setup.exe`;
+              const sig = (a) => fs.readFileSync(`APKPeek_${v}_${a}-setup.exe.sig`, "utf8").trim();
+              const notes = fs.existsSync(notesFile) ? fs.readFileSync(notesFile, "utf8") : "";
+              fs.writeFileSync("latest.json", JSON.stringify({ version: v, notes, pub_date: new Date().toISOString(), platforms: {
+                "windows-x86_64": { signature: sig("x64"), url: url("x64") },
+                "windows-aarch64": { signature: sig("arm64"), url: url("arm64") } } }, null, 2));
+            ' "$V" "$GITHUB_REPOSITORY" "../changelogs/apk-peek-v$V-CHANGELOG.md"
+            gh release upload "v$V" latest.json --repo "$GITHUB_REPOSITORY" --clobber
+            echo "✓ التحديث التلقائي جاهز"
+          else
+            echo "::warning::ما فيه توقيعات — الإصدار ينشر بدون تحديث تلقائي (أضف أسرار TAURI_SIGNING_PRIVATE_KEY)."
+          fi
+          echo "✓ الإصدار v$V منشور"

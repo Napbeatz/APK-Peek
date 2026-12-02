@@ -1,0 +1,9 @@
+node_modules/
+src/vendor/
+target/
+shell/dist/
+src-tauri/gen/
+src-tauri/icons/
+*.jks
+*.key
+.env

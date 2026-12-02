@@ -1,0 +1,70 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "APK Peek",
+  "mainBinaryName": "APKPeek",
+  "version": "1.0.0",
+  "identifier": "com.nabil.apkpeek",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "APK Peek",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 760,
+        "minHeight": 560,
+        "center": true,
+        "visible": false,
+        "backgroundColor": "#0c1120",
+        "dragDropEnabled": true,
+        "decorations": false,
+        "shadow": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Nabil Ahmed Ali Al-Turki",
+    "copyright": "© 2026 Nabil Ahmed Ali Al-Turki — MIT License",
+    "license": "MIT",
+    "homepage": "https://github.com/Napbeatz/APK-Peek",
+    "category": "Utility",
+    "shortDescription": "APK Peek — app icons and details for APK files",
+    "longDescription": "APK Peek shows the real app icon on APK, XAPK, APKS and APKM files in File Explorer, and shows each app's name, version, permissions and signer.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["apk", "xapk", "apks", "apkm"],
+        "name": "APKPeek.Package",
+        "description": "Android Package",
+        "role": "Viewer",
+        "mimeType": "application/vnd.android.package-archive"
+      }
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc5OEQxMDg3NzdDNkYzMTQKUldRVTg4WjNoeENOZVREMDZFOXEzeG82enh4WXdiTDk3SklvbWVDN21GN052bTQ1K0ZiSEdaam4K",
+      "endpoints": [
+        "https://github.com/Napbeatz/APK-Peek/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}
