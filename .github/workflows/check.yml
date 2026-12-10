@@ -3,7 +3,7 @@ name: فحص سريع (بدون نشر)
 # يشتغل على أي فرع غير main: نفس فحوصات البناء بدون ما ينشر أي إصدار.
 on:
   push:
-    branches-ignore: [main]
+    branches-ignore: [main, "dependabot/**"]  # فروع Dependabot يشغّل بناءها التجريبي ورك‑فلو الدمج الآمن (بأسرار التوقيع)
   pull_request:
   workflow_dispatch:
 

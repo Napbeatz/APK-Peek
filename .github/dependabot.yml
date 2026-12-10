@@ -1,0 +1,48 @@
+# ============================================================================
+# Dependabot: يتابع أحدث إصدارات أدوات البناء والمكتبات ويفتح طلبات تحديث أسبوعياً.
+# ما يندمج شي لحاله إلا بعد التأكد (ورك‑فلو dependabot-auto-merge.yml):
+#   • تحديثات أكشنز GitHub الصغيرة: تندمج مباشرة.
+#   • تحديثات المكتبات الصغيرة: تندمج فقط بعد ما ينجح البناء التجريبي (check.yml) عليها.
+#   • أي تحديث كبير (major): ينعلَّم «يحتاج مراجعة» ولا يندمج.
+# الدمج ما يشغّل بناء/نشر — التحديث يطلع أثره مع أول إصدار جديد ترفعه.
+# ============================================================================
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+    schedule:
+      interval: "weekly"
+      day: "thursday"
+    groups:
+      # التحديثات الصغيرة (minor/patch) في طلب واحد — الكبيرة (major) تجي لحالها وتنتظر المراجعة
+      safe:
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+  - package-ecosystem: "npm"
+    directories:
+      - "/"
+    schedule:
+      interval: "weekly"
+      day: "thursday"
+    groups:
+      # التحديثات الصغيرة (minor/patch) في طلب واحد — الكبيرة (major) تجي لحالها وتنتظر المراجعة
+      safe:
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"
+  - package-ecosystem: "cargo"
+    directories:
+      - "/src-tauri"
+      - "/core"
+      - "/shell"
+    schedule:
+      interval: "weekly"
+      day: "thursday"
+    groups:
+      # التحديثات الصغيرة (minor/patch) في طلب واحد — الكبيرة (major) تجي لحالها وتنتظر المراجعة
+      safe:
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "deps"

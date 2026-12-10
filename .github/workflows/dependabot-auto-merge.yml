@@ -1,0 +1,80 @@
+# ============================================================================
+# يمر يومياً على طلبات Dependabot المفتوحة ويقرر بأمان:
+#   • تحديث كبير (major)               ← علامة «يحتاج مراجعة» + تعليق، بدون دمج.
+#   • أكشنز GitHub صغيرة               ← دمج مباشر.
+#   • مكتبات صغيرة + فيه بناء تجريبي   ← يشغّل البناء التجريبي على فرع التحديث (بدون نشر)،
+#                                         ينجح → دمج، يفشل → «يحتاج مراجعة».
+#   • مكتبات صغيرة بدون بناء تجريبي   ← «يحتاج مراجعة».
+# يشتغل بجدول (مو عند فتح الطلب) عشان البناء التجريبي ياخذ أسرار التوقيع — أسرار المستودع
+# ما توصل للورك‑فلوهات اللي يشغّلها Dependabot نفسه.
+# الدمج بـ GITHUB_TOKEN فما يشغّل بناء/نشر — التحديث يطلع أثره مع أول إصدار جديد.
+# ============================================================================
+name: "تحديثات Dependabot: فحص ودمج آمن"
+
+on:
+  schedule:
+    - cron: "41 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # ورك‑فلو البناء التجريبي (بدون نشر) — فاضي = ما فيه
+      CHECK: "check.yml"
+      LABEL: "يحتاج مراجعة"
+    steps:
+      - name: فحص الطلبات ودمج الآمن منها
+        run: |
+          set -uo pipefail
+          gh label create "$LABEL" --color D93F0B --description "تحديث من Dependabot ينتظر مراجعة" --force >/dev/null 2>&1 || true
+          gh pr list --author "app/dependabot" --state open --limit 50 \
+            --json number,title,headRefName,headRefOid,labels > prs.json
+          echo "طلبات مفتوحة: $(jq length prs.json)"
+          jq -c '.[]' prs.json | while read -r PR; do
+            N=$(jq -r .number <<<"$PR"); T=$(jq -r .title <<<"$PR")
+            BR=$(jq -r .headRefName <<<"$PR"); SHA=$(jq -r .headRefOid <<<"$PR")
+            HAS=$(jq -r --arg l "$LABEL" '[.labels[].name] | index($l) != null' <<<"$PR")
+            review() {
+              if [ "$HAS" != "true" ]; then
+                gh pr edit "$N" --add-label "$LABEL" || true
+                gh pr comment "$N" --body "🔎 $1" || true
+              fi
+              echo "#$N ⏸️ $1"
+            }
+            merge() { if gh pr merge "$N" --merge --delete-branch; then echo "#$N ✅ اندمج"; else echo "::warning::#$N تعذّر الدمج"; fi; }
+
+            if ! grep -q "the safe group" <<<"$T"; then
+              review "تحديث كبير (major) — ممكن يغيّر طريقة عمل الأداة، يحتاج مراجعة قبل الدمج."; continue
+            fi
+            if [[ "$BR" == dependabot/github_actions/* ]]; then merge; continue; fi
+            if [ -z "$CHECK" ]; then
+              review "ما فيه بناء تجريبي بدون نشر في هذا المستودع — يحتاج مراجعة قبل الدمج."; continue
+            fi
+
+            RUNS=$(gh run list --workflow "$CHECK" --commit "$SHA" --limit 20 --json status,conclusion,event || echo '[]')
+            if jq -e 'any(.[]; .conclusion=="success")' <<<"$RUNS" >/dev/null; then merge; continue; fi
+            if jq -e 'any(.[]; .event=="workflow_dispatch" and .status!="completed")' <<<"$RUNS" >/dev/null; then
+              echo "#$N ⏳ البناء التجريبي شغّال — ينفحص بالمرة الجاية"; continue
+            fi
+            if jq -e 'any(.[]; .event=="workflow_dispatch" and .status=="completed")' <<<"$RUNS" >/dev/null; then
+              review "البناء التجريبي فشل مع هذا التحديث — ما اندمج، يحتاج مراجعة."; continue
+            fi
+            if gh workflow run "$CHECK" --ref "$BR"; then
+              echo "#$N 🧪 بدأ البناء التجريبي على $BR — النتيجة تنفحص بالمرة الجاية"
+            else
+              echo "::warning::#$N تعذّر تشغيل $CHECK"
+            fi
+          done
