@@ -72,7 +72,8 @@ jobs:
             if jq -e 'any(.[]; .event=="workflow_dispatch" and .status=="completed")' <<<"$RUNS" >/dev/null; then
               review "البناء التجريبي فشل مع هذا التحديث — ما اندمج، يحتاج مراجعة."; continue
             fi
-            if gh workflow run "$CHECK" --ref "$BR"; then
+            if gh workflow run "$CHECK" --ref "$BR" || { sleep 15; gh workflow run "$CHECK" --ref "$BR"; }; then
+              sleep 5
               echo "#$N 🧪 بدأ البناء التجريبي على $BR — النتيجة تنفحص بالمرة الجاية"
             else
               echo "::warning::#$N تعذّر تشغيل $CHECK"
