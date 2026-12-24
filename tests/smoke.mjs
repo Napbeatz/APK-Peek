@@ -10,6 +10,7 @@ import { chromium } from 'playwright-core';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const demo = JSON.parse(readFileSync(join(root, 'tests', 'fixtures', 'demo.json'), 'utf8'));
 const SHOTS = process.env.SHOTS ? join(root, process.env.SHOTS) : null;
+const SHOTS_TMP = process.env.SHOTS_TMP; // extra pictures for checking by eye
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.woff2': 'font/woff2' };
@@ -37,7 +38,10 @@ const mock = (demo) => {
         switch (cmd) {
           case 'pick_folder': return demo.folder;
           case 'pick_files': return demo.items.slice(0, 2).map((i) => i.path);
-          case 'list_packages': return args.paths[0] === demo.folder ? demo.items.map((i) => i.path) : args.paths;
+          case 'list_packages':
+            if (window.__scan) await window.__scan(args);
+            if (window.__missing) throw 'missing';
+            return args.paths[0] === demo.folder ? demo.items.map((i) => i.path) : args.paths;
           case 'inspect': await new Promise((r) => setTimeout(r, 15)); return JSON.parse(JSON.stringify(byPath[args.path]));
           case 'icon': return byPath[args.path].icon;
           case 'rename_file': return args.path.replace(/[^\\]+$/, args.name + args.path.match(/\.[^.]+$/)[0]);
@@ -49,7 +53,7 @@ const mock = (demo) => {
         }
       },
     },
-    event: { listen: async () => () => {} },
+    event: { listen: async (name, fn) => { (window.__on ||= {})[name] = fn; return () => {}; } },
     window: { getCurrentWindow: () => ({ isMaximized: async () => true, onResized: async () => {}, minimize() {}, toggleMaximize() {}, close() {}, startDragging() {} }) },
   };
 };
@@ -132,7 +136,8 @@ async function page(lang, theme = 'dark') {
   await pg.keyboard.press('Control+Comma');
   await pg.waitForSelector('.sets');
   const about = await pg.textContent('.sets');
-  check(about.includes('نبيل أحمد علي التركي') && about.includes('napbeatz@outlook.com'), 'about shows the developer and contact email');
+  check(about.includes('napbeatz@outlook.com') && !/نبيل|Nabil/i.test(about), 'about shows the contact email and no personal name');
+  check((await pg.textContent('#lastPath')).includes(demo.folder), 'settings show the remembered folder');
   await pg.keyboard.press('Escape');
 
   const ids = await pg.$$eval('[id]', (els) => els.map((e) => e.id));
@@ -155,6 +160,69 @@ async function page(lang, theme = 'dark') {
   const texts = await pg.evaluate(() => { const c = document.body.cloneNode(true); c.querySelectorAll('#grid,.p-head small').forEach((e) => e.remove()); return c.innerText; });
   const arabic = texts.match(/[\u0600-\u06FF][\u0600-\u06FF\s]*/g);
   check(!arabic, arabic ? `Arabic text left in the English interface: ${arabic.join(', ')}` : 'no Arabic text left in the English interface');
+  check(!errors.length, errors.length ? `console errors: ${errors.join(' | ')}` : 'no console errors');
+  await ctx.close();
+}
+
+// ---------------- slow folder: the search is visible, and files show up before it ends
+{
+  const { pg, errors, ctx } = await page('ar');
+  await pg.evaluate(() => { window.__scan = (a) => new Promise((r) => { window.__args = a; window.__end = r; }); });
+  await pg.click('#btnFolder');
+  await pg.waitForSelector('#scan', { state: 'visible' });
+  check(await pg.isHidden('#home') && await pg.isHidden('#none'), 'slow folder: a search message shows instead of an empty folder');
+  if (SHOTS_TMP) { await pg.waitForTimeout(500); await pg.screenshot({ path: join(SHOTS_TMP, 'scan.png') }); }
+  await pg.evaluate((files) => window.__on['scan-found']({ payload: { scan: window.__args.scan, files } }), demo.items.slice(0, 3).map((i) => i.path));
+  await pg.waitForFunction(() => document.querySelectorAll('#grid .tile').length === 3 && !document.querySelector('#grid .sk'));
+  check(await pg.isHidden('#scan') && await pg.isVisible('#progress'), 'files found so far are read while the search goes on');
+  await pg.evaluate(() => window.__end());
+  await pg.waitForFunction((n) => document.querySelectorAll('#grid .tile').length === n && !document.querySelector('#grid .sk'), demo.items.length);
+  check(await pg.isHidden('#progress'), 'search ends with every file listed once');
+  const order = () => pg.$$eval('#grid .tile', (t) => t.map((x) => x.dataset.id));
+  const byName = await order();
+  await pg.selectOption('#sort', 'size');
+  const bySize = await order();
+  await pg.selectOption('#sort', 'name');
+  check(byName.join() !== bySize.join() && byName.join() === (await order()).join(), 'sorting reorders the cards');
+
+  // closing during a search stops it and goes home
+  await pg.click('#btnFolder');
+  await pg.waitForSelector('#scan', { state: 'visible' });
+  await pg.click('#btnClear');
+  await pg.evaluate(() => window.__end());
+  await pg.waitForTimeout(100);
+  check(await pg.isVisible('#home') && await pg.isHidden('#gallery'), 'closing during a search returns home');
+  check(!errors.length, errors.length ? `console errors: ${errors.join(' | ')}` : 'no console errors');
+  await ctx.close();
+}
+
+// ---------------- last folder
+{
+  const { pg, errors, ctx } = await page('ar');
+  const full = () => pg.waitForFunction((n) => document.querySelectorAll('#grid .tile').length === n && !document.querySelector('#grid .sk'), demo.items.length);
+  check(await pg.isVisible('#home'), 'first start shows the home screen');
+  await pg.click('#btnFolder');
+  await full();
+  await pg.reload();
+  await full();
+  check(true, 'next start opens the last folder');
+  await pg.keyboard.press('Control+Comma');
+  if (SHOTS_TMP) { await pg.waitForTimeout(400); await pg.screenshot({ path: join(SHOTS_TMP, 'settings.png') }); }
+  await pg.click('[data-opt="last"][data-v="off"]');
+  await pg.reload();
+  await pg.waitForTimeout(300);
+  check(await pg.isVisible('#home'), 'turned off in settings: starts on the home screen');
+  await pg.click('#btnFolder');
+  await full();
+  check(await pg.evaluate(() => JSON.parse(localStorage.getItem('ap.lastFolder'))) === null, 'turned off: the folder is not saved');
+  await pg.evaluate(() => { localStorage.setItem('ap.last', '"on"'); localStorage.setItem('ap.lastFolder', '"X:\\\\gone"'); });
+  await pg.addInitScript(() => { window.__missing = true; });
+  await pg.reload();
+  await pg.waitForTimeout(300);
+  check(await pg.isVisible('#home') && !(await pg.$('.toast')), 'last folder no longer exists: starts on the home screen');
+  await pg.click('#btnFolder');
+  await pg.waitForSelector('.toast.error');
+  check(await pg.isVisible('#home'), 'opening a missing folder explains why');
   check(!errors.length, errors.length ? `console errors: ${errors.join(' | ')}` : 'no console errors');
   await ctx.close();
 }

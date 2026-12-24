@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use apkpeek_core::{Info, Package};
 use base64::Engine;
@@ -90,35 +90,77 @@ async fn icon(path: String, size: u32) -> Result<String, String> {
     .await?
 }
 
+/// The scan the interface is waiting for; an older one stops as soon as this changes.
+static SCAN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Serialize)]
+struct ScanFound {
+    scan: u64,
+    files: Vec<String>,
+}
+
 /// Expands folders into the packages they hold (optionally including subfolders).
+/// Long scans report what they found so far through `scan-found`; the full list is returned at the end.
 #[tauri::command]
-async fn list_packages(paths: Vec<String>, deep: bool) -> Result<Vec<String>, String> {
+async fn list_packages(window: WebviewWindow, paths: Vec<String>, deep: bool, scan: u64) -> Result<Vec<String>, String> {
+    SCAN.store(scan, Ordering::SeqCst);
     blocking(move || {
-        let mut out = Vec::new();
+        let mut s = Scan { window, id: scan, deep, out: Vec::new(), sent: 0, last: Instant::now() };
+        let mut opened = paths.is_empty();
         for p in paths {
             let p = PathBuf::from(p);
             if p.is_dir() {
-                walk(&p, deep, 0, &mut out);
+                opened = true;
+                s.walk(&p, 0);
             } else if is_package(&p) {
-                out.push(p.to_string_lossy().into_owned());
+                opened = true;
+                s.out.push(p.to_string_lossy().into_owned());
             }
         }
+        if !opened {
+            return Err("missing".to_string());
+        }
+        let mut out = s.out;
         out.sort_by_key(|s| s.to_lowercase());
         out.dedup();
-        out
+        Ok(out)
     })
-    .await
+    .await?
 }
 
-fn walk(dir: &Path, deep: bool, depth: u32, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() && deep && depth < 12 && !ft.is_symlink() {
-            walk(&p, deep, depth + 1, out);
-        } else if ft.is_file() && is_package(&p) && out.len() < 20_000 {
-            out.push(p.to_string_lossy().into_owned());
+struct Scan {
+    window: WebviewWindow,
+    id: u64,
+    deep: bool,
+    out: Vec<String>,
+    sent: usize,
+    last: Instant,
+}
+
+impl Scan {
+    fn walk(&mut self, dir: &Path, depth: u32) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            if SCAN.load(Ordering::Relaxed) != self.id {
+                return;
+            }
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() && self.deep && depth < 12 && !ft.is_symlink() {
+                self.walk(&p, depth + 1);
+            } else if ft.is_file() && is_package(&p) && self.out.len() < 20_000 {
+                self.out.push(p.to_string_lossy().into_owned());
+            }
+            self.report();
+        }
+    }
+
+    fn report(&mut self) {
+        if self.out.len() > self.sent && self.last.elapsed() >= Duration::from_millis(150) {
+            let files = self.out[self.sent..].to_vec();
+            self.sent = self.out.len();
+            self.last = Instant::now();
+            let _ = self.window.emit("scan-found", ScanFound { scan: self.id, files });
         }
     }
 }
@@ -146,9 +188,13 @@ async fn pick_files(window: WebviewWindow, title: String) -> Vec<String> {
 }
 
 #[tauri::command]
-async fn pick_folder(window: WebviewWindow, title: String) -> Option<String> {
+async fn pick_folder(window: WebviewWindow, title: String, start: Option<String>) -> Option<String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    window.dialog().file().set_parent(&window).set_title(title).pick_folder(move |f| {
+    let mut d = window.dialog().file().set_parent(&window).set_title(title);
+    if let Some(dir) = start {
+        d = d.set_directory(dir);
+    }
+    d.pick_folder(move |f| {
         let _ = tx.send(f);
     });
     blocking(move || rx.recv().ok().flatten()).await.ok().flatten().and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
@@ -250,7 +296,7 @@ struct Exported {
 /// Saves the icons of many packages into one folder; `names` are the file names to use.
 #[tauri::command]
 async fn export_icons(window: WebviewWindow, paths: Vec<String>, names: Vec<String>, size: u32, format: String, title: String) -> Result<Option<Exported>, String> {
-    let Some(folder) = pick_folder(window, title).await else { return Ok(None) };
+    let Some(folder) = pick_folder(window, title, None).await else { return Ok(None) };
     blocking(move || {
         let ext = if format == "ico" { "ico" } else { "png" };
         let (mut count, mut failed) = (0, 0);
@@ -352,7 +398,7 @@ fn window_theme(window: WebviewWindow, dark: bool) {
 /// Safety net: show the window even if the page never reports ready.
 fn show_later(w: WebviewWindow) {
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(2500));
+        std::thread::sleep(Duration::from_millis(2500));
         if !w.is_visible().unwrap_or(true) {
             let _ = w.show();
             let _ = w.set_focus();

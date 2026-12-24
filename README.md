@@ -35,6 +35,7 @@
 - ✍️ **التوقيع:** من وقّع التطبيق وبصمته، وتنبيه للنسخ التجريبية.
 - 🔁 **النسخ المكررة والأقدم والموقّعة من جهة ثانية** في المجلد.
 - 🏷️ **إعادة تسمية جماعية** بأسماء واضحة مثل `واتساب_v2.24.apk`.
+- 📂 **آخر مجلد فتحته** يرجع لك أول ما تشغّل البرنامج، وتقدر توقفه من الإعدادات.
 - 💾 **حفظ الأيقونات** كصور PNG (من 48 إلى 1024) أو ملفات ICO.
 - 🌐 عربي وإنجليزي · 🌙 داكن وفاتح · 🔄 تحديث تلقائي · 💻 نسخة لأجهزة ARM.
 
@@ -83,6 +84,7 @@ Windows doesn't know Android packages, so every APK file looks the same. **APK P
 - ✍️ **Signer:** who signed the app and its fingerprint, with a warning for debug builds.
 - 🔁 **Duplicates, older versions and copies signed by someone else** in a folder.
 - 🏷️ **Batch rename** to clear names such as `WhatsApp_v2.24.apk`, with a preview.
+- 📂 **Opens your last folder** when it starts (can be turned off in Settings).
 - 💾 **Save icons** as PNG (48 to 1024 px) or ICO files, for one app or all of them.
 - 🌐 Arabic and English · 🌙 Dark and light · 🔄 Automatic updates · 💻 Native ARM64 build.
 
@@ -99,7 +101,7 @@ Download `APKPeek_x.x.x_x64-setup.exe` (or `arm64-setup.exe` for ARM PCs) from t
 
 ### Build from source
 
-Requirements: Windows 10/11, [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 24, and the Visual Studio C++ build tools.
+Requirements: Windows 10/11, [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 26, and the Visual Studio C++ build tools.
 
 ```powershell
 npm ci

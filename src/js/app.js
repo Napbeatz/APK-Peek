@@ -1,6 +1,6 @@
 /* APK Peek — interface */
 'use strict';
-const APP_VERSION='1.0.0';
+const APP_VERSION='1.1.0';
 const EMAIL='napbeatz@outlook.com',REPO='https://github.com/Napbeatz/APK-Peek';
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)],byId=(id)=>document.getElementById(id);
 const esc=(s)=>String(s??'').replace(/[&<>"']/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -71,7 +71,7 @@ const ltr=(s)=>`<bdi dir="ltr">${esc(s)}</bdi>`;
 /* ================= state ================= */
 const FALLBACK='img/apk-file.png';
 const st={items:[],byId:new Map(),src:null,deep:store.get('deep',false),filter:'all',sort:store.get('sort','name'),view:store.get('view','grid'),
-  q:'',sel:new Set(),anchor:null,open:null,token:0,loading:0,total:0,done:0};
+  q:'',sel:new Set(),anchor:null,open:null,token:Date.now(),scanning:false};
 let nextId=1;
 const nameOf=(it)=>(AR&&it.labelAr)||it.labelEn||it.label||it.file;
 const otherName=(it)=>{const n=nameOf(it);const o=AR?(it.labelEn||it.label):(it.labelAr||'');return o&&o!==n?o:''};
@@ -98,31 +98,43 @@ function visible(){const f=(FILTERS.find((x)=>x[0]===st.filter)||FILTERS[0])[2];
   return list.sort((a,b)=>(a.state==='loading')-(b.state==='loading')||by(a,b))}
 
 /* ================= opening files ================= */
+const WORKERS=Math.max(4,Math.min(8,navigator.hardwareConcurrency||4));
+const remember=()=>store.get('last','on')==='on';
+let onFound=null; // takes the files a running scan reports before it ends
 async function openPaths(paths,opts={}){
   if(!DESKTOP){ui.alert('APK Peek',t('webNote'));return}
   if(!paths||!paths.length)return;
   const token=++st.token;
   const folder=paths.length===1&&!/\.(apk|xapk|apks|apkm)$/i.test(paths[0])?paths[0]:null;
   st.src={paths,folder,name:folder?baseName(folder):count(paths.length,'files')};
-  let files=[];try{files=await invoke('list_packages',{paths,deep:!!(folder&&st.deep)})}catch(e){files=[]}
-  if(token!==st.token)return;
-  st.items=files.map((p)=>({id:nextId++,path:p,file:baseName(p),state:'loading',fileSize:0,versionCode:0,modified:0,permissions:[],abis:[],splits:[]}));
-  st.byId=new Map(st.items.map((i)=>[i.id,i]));st.sel.clear();st.anchor=null;st.open=null;st.filter='all';
-  st.total=files.length;st.done=0;showMain();render();
-  if(opts.openFirst&&st.items.length===1)st.open=st.items[0].id;
-  const queue=[...st.items];let frame=0;
-  const work=async()=>{while(queue.length&&token===st.token){const it=queue.shift();let r;
+  st.items=[];st.byId.clear();st.sel.clear();st.anchor=null;st.open=null;st.filter='all';st.scanning=true;
+  showMain();render();
+  const seen=new Set(),queue=[];let running=0,timer=0;
+  // Drawing waits longer when it costs more, so a big folder never blocks the window.
+  let gap=60;
+  const draw=()=>{if(timer)return;timer=setTimeout(()=>{timer=0;if(token!==st.token)return;const t0=performance.now();analyze();render();gap=Math.max(60,(performance.now()-t0)*3)},gap)};
+  const work=async()=>{while(queue.length&&token===st.token){const it=queue.shift();if(!st.byId.has(it.id))continue;let r;
     try{r=await invoke('inspect',{path:it.path})}catch(e){r={error:'unreadable'}}
     if(token!==st.token)return;
-    Object.assign(it,r||{});it.state=it.error?'bad':'ok';st.done++;
-    if(!frame)frame=requestAnimationFrame(()=>{frame=0;analyze();render()})}};
-  await Promise.all(Array.from({length:Math.min(4,queue.length)},work));
+    Object.assign(it,r||{});it.state=it.error?'bad':'ok';draw()}
+    running--};
+  const add=(files)=>{for(const p of files){if(seen.has(p))continue;seen.add(p);
+      const it={id:nextId++,path:p,file:baseName(p),state:'loading',fileSize:0,versionCode:0,modified:0,permissions:[],abis:[],splits:[]};
+      st.items.push(it);st.byId.set(it.id,it);queue.push(it)}
+    while(running<WORKERS&&queue.length){running++;work()}};
+  onFound=(m)=>{if(m&&m.scan===token&&token===st.token){add(m.files||[]);draw()}};
+  let files;try{files=await invoke('list_packages',{paths,deep:!!(folder&&st.deep),scan:token})}
+  catch(e){if(token!==st.token)return;clearAll();if(!opts.restore)ui.toast(t('folderGone'),'error');return}
   if(token!==st.token)return;
-  analyze();render();
+  st.scanning=false;add(files||[]);
+  if(folder&&remember())store.set('lastFolder',folder);
+  if(opts.openFirst&&st.items.length===1)st.open=st.items[0].id;
+  render();
 }
 async function pickFiles(){if(!DESKTOP)return ui.alert('APK Peek',t('webNote'));const p=await invoke('pick_files',{title:t('chooseFiles')}).catch(()=>[]);if(p&&p.length)openPaths(p,{openFirst:true})}
-async function pickFolder(){if(!DESKTOP)return ui.alert('APK Peek',t('webNote'));const p=await invoke('pick_folder',{title:t('chooseFolder')}).catch(()=>null);if(p)openPaths([p])}
-function clearAll(){st.token++;st.items=[];st.byId.clear();st.src=null;st.sel.clear();st.open=null;st.q='';byId('q').value='';showMain();render()}
+async function pickFolder(){if(!DESKTOP)return ui.alert('APK Peek',t('webNote'));const p=await invoke('pick_folder',{title:t('chooseFolder'),start:(st.src&&st.src.folder)||store.get('lastFolder',null)}).catch(()=>null);if(p)openPaths([p])}
+function clearAll(){st.token++;if(st.scanning){st.scanning=false;invoke('list_packages',{paths:[],deep:false,scan:st.token}).catch(()=>{})}
+  st.items=[];st.byId.clear();st.src=null;st.sel.clear();st.open=null;st.q='';byId('q').value='';showMain();render()}
 
 /* ================= rendering ================= */
 function showMain(){const has=!!st.src;byId('home').hidden=has;byId('gallery').hidden=!has;byId('bar').hidden=!has}
@@ -133,30 +145,40 @@ function badges(it){const b=[];
   if(it.signerDiff)b.push(['signer',t('bSigner')]);
   if(it.signer&&it.signer.debug)b.push(['debug',t('bDebug')]);
   return b.map(([c,s])=>`<i class="bd ${c}">${esc(s)}</i>`).join('')}
-function iconImg(it,cls=''){return it.state==='loading'?`<span class="sk ${cls}"></span>`:`<img class="${cls}" src="${it.icon||FALLBACK}" alt="" draggable="false">`}
+function iconImg(it,cls=''){return it.state==='loading'?`<span class="sk ${cls}"></span>`:`<img class="${cls}" alt="" draggable="false">`}
 function card(it){const on=st.sel.has(it.id)?' on':'',op=st.open===it.id?' open':'';
   if(st.view==='list')return `<div class="row-it${on}${op}" data-id="${it.id}" tabindex="-1">${iconImg(it,'ri')}<div class="rn"><b>${esc(it.state==='loading'?it.file:nameOf(it))}</b><small>${esc(it.file)}</small></div>
     <span class="rp">${esc(it.package||'')}</span><span class="rv">${esc(verText(it))}</span><span class="ra">${it.minSdk?esc(androidName(it.minSdk)):''}</span><span class="rs">${fmtSize(it.fileSize)}</span><span class="rb">${badges(it)}</span></div>`;
   return `<div class="tile${on}${op}${it.state==='bad'?' bad':''}" data-id="${it.id}" tabindex="-1">${iconImg(it,'ti')}<b>${esc(it.state==='loading'?it.file:nameOf(it))}</b>
     <small>${it.state==='ok'?`${ltr(verText(it))} · ${fmtSize(it.fileSize)}`:it.state==='bad'?esc(it.file):'&nbsp;'}</small><span class="bds">${badges(it)}</span></div>`}
+// Keeps the cards that did not change: rebuilding hundreds of them for every file read froze the window.
+function paint(grid,head,list){
+  const tpl=document.createElement('template'),make=(html)=>{tpl.innerHTML=html;return tpl.content.firstElementChild};
+  const want=head?[make(head)]:[];
+  for(const it of list){const html=card(it);
+    if(!it.node||it.html!==html){it.node=make(html);it.html=html;const img=$('img',it.node);if(img)img.src=it.icon||FALLBACK}
+    want.push(it.node)}
+  const keep=new Set(want);[...grid.children].forEach((el)=>{if(!keep.has(el))el.remove()});
+  let cur=grid.firstElementChild;for(const el of want){if(el===cur)cur=cur.nextElementSibling;else grid.insertBefore(el,cur)}}
 function render(){
   if(!st.src){renderPanel();return}
   const list=visible();
   const grid=byId('grid');grid.className=st.view==='list'?'list':'grid';
-  grid.innerHTML=(st.view==='list'&&list.length?`<div class="row-h"><span></span><span>${t('colName')}</span><span>${t('colPackage')}</span><span>${t('colVersion')}</span><span>${t('colAndroid')}</span><span>${t('colSize')}</span><span></span></div>`:'')+list.map(card).join('');
-  byId('none').hidden=!!list.length||st.loading>0;
+  paint(grid,st.view==='list'&&list.length?`<div class="row-h"><span></span><span>${t('colName')}</span><span>${t('colPackage')}</span><span>${t('colVersion')}</span><span>${t('colAndroid')}</span><span>${t('colSize')}</span><span></span></div>`:'',list);
+  const none=byId('none'),blank=!st.items.length,searching=st.scanning&&blank;byId('scan').hidden=!searching;none.hidden=!!list.length||searching;
+  $('p',none).textContent=t(blank?'emptyFolder':'noMatch');byId('noneDeep').hidden=!(blank&&st.src.folder&&!st.deep);
   // toolbar
   byId('srcName').textContent=st.src.name;
-  byId('srcCount').textContent=st.src.folder?`· ${count(st.items.length,'files')}`:'';
+  byId('srcCount').textContent=st.src.folder&&!searching?`· ${count(st.items.length,'files')}`:'';
   byId('deepWrap').hidden=!st.src.folder;byId('deep').checked=st.deep;
   const counts=Object.fromEntries(FILTERS.map(([id,,f])=>[id,st.items.filter(f).length]));
-  byId('filters').innerHTML=FILTERS.filter(([id])=>id==='all'||counts[id]).map(([id,k])=>`<button class="fchip${st.filter===id?' on':''} f-${id}" data-f="${id}">${t(k)}<i>${counts[id]}</i></button>`).join('');
+  byId('filters').innerHTML=searching?'':FILTERS.filter(([id])=>id==='all'||counts[id]).map(([id,k])=>`<button class="fchip${st.filter===id?' on':''} f-${id}" data-f="${id}">${t(k)}<i>${counts[id]}</i></button>`).join('');
   $$('#viewSeg button').forEach((b)=>b.classList.toggle('on',b.dataset.view===st.view));
   const n=st.sel.size;
   byId('btnRename').querySelector('span:last-child').textContent=n>1?`${t('rename')} (${n})`:t('rename');
   byId('btnExport').querySelector('span:last-child').textContent=n>1?`${t('exportIcons')} (${n})`:t('exportIcons');
-  const pr=byId('progress'),loading=st.done<st.total;pr.hidden=!loading;
-  if(loading){$('i',pr).style.width=Math.round(st.done/st.total*100)+'%';$('span',pr).textContent=t('reading',{d:st.done,n:st.total})}
+  const pr=byId('progress'),total=st.items.length,done=st.items.filter((i)=>i.state!=='loading').length;pr.hidden=searching||(!st.scanning&&done===total);
+  if(!pr.hidden){$('i',pr).style.width=total&&!st.scanning?Math.round(done/total*100)+'%':'0';$('span',pr).textContent=st.scanning?t('scanFound',{n:total}):t('reading',{d:done,n:total})}
   renderPanel();
 }
 
@@ -271,7 +293,7 @@ byId('ctx').addEventListener('keydown',(e)=>{const bs=$$('#ctx button'),i=bs.ind
   if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeCtx()}
   else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const n=bs[(i+(e.key==='ArrowDown'?1:-1)+bs.length)%bs.length];if(n)n.focus()}});
 function removeSelected(){const ids=new Set(st.sel);st.items=st.items.filter((i)=>!ids.has(i.id));ids.forEach((id)=>st.byId.delete(id));
-  if(ids.has(st.open))st.open=null;st.sel.clear();st.total=st.items.length;st.done=Math.min(st.done,st.total);analyze();render()}
+  if(ids.has(st.open))st.open=null;st.sel.clear();analyze();render()}
 
 /* ================= rename ================= */
 const TOKENS=[['{name}','tName'],['{version}','tVersion'],['{code}','tCode'],['{package}','tPackage']];
@@ -332,6 +354,7 @@ function fillSort(){sortSel.innerHTML=[['name','sName'],['version','sVersion'],[
 sortSel.onchange=()=>{st.sort=sortSel.value;store.set('sort',st.sort);render()};
 $$('#viewSeg button').forEach((b)=>b.onclick=()=>{st.view=b.dataset.view;store.set('view',st.view);render()});
 byId('deep').onchange=()=>{st.deep=byId('deep').checked;store.set('deep',st.deep);if(st.src&&st.src.folder)openPaths([st.src.folder])};
+byId('noneDeep').onclick=()=>{byId('deep').checked=true;byId('deep').onchange()};
 byId('btnRename').onclick=()=>renameDialog();
 byId('btnExport').onclick=()=>exportDialog();
 byId('btnClear').onclick=clearAll;
@@ -362,8 +385,8 @@ document.addEventListener('keydown',(e)=>{
 });
 
 /* ================= settings and about ================= */
-const OPTS={lang:[['auto','langAuto','monitor'],['ar','العربية',null],['en','English',null]],look:[['auto','auto','monitor'],['dark','dark','moon'],['light','light','sun']],motion:[['auto','auto','monitor'],['calm','calm','zap'],['full','full','sparkles']]};
-const curOpt=(key)=>key==='lang'?langPref():key==='look'?look.theme:look.motion;
+const OPTS={lang:[['auto','langAuto','monitor'],['ar','العربية',null],['en','English',null]],look:[['auto','auto','monitor'],['dark','dark','moon'],['light','light','sun']],motion:[['auto','auto','monitor'],['calm','calm','zap'],['full','full','sparkles']],last:[['on','on',null],['off','off',null]]};
+const curOpt=(key)=>key==='lang'?langPref():key==='look'?look.theme:key==='last'?store.get('last','on'):look.motion;
 const segx=(key)=>`<div class="segx">${OPTS[key].map(([v,label,icon])=>`<button class="${curOpt(key)===v?'on':''}" data-opt="${key}" data-v="${v}">${icon?ic(icon):''}${TEXT.en[label]?t(label):label}</button>`).join('')}</div>`;
 const kbd=(a,b)=>(a.includes('+')?a.split('+').map((x)=>`<kbd>${x}</kbd>`).join(' + '):`<kbd>${a}</kbd>`)+(b?` + <kbd>${b}</kbd>`:'');
 const helpSec=(n)=>`<details${n===1?' open':''}><summary>${t(`h${n}t`)}</summary><ul>${t(`h${n}`).map((x)=>`<li>${esc(x)}</li>`).join('')}</ul></details>`;
@@ -372,6 +395,9 @@ function openSettings(){return ui.modal({title:t('settings'),wide:true,buttons:[
     <div class="set-line"><span><b>${t('language')}</b><small>${t('languageHint')}</small></span>${segx('lang')}</div>
     <div class="set-line"><span><b>${t('colors')}</b><small>${t('colorsHint')}</small></span>${segx('look')}</div>
     <div class="set-line"><span><b>${t('motion')}</b><small>${t('motionHint')}</small></span>${segx('motion')}</div>
+  </section>
+  <section class="set-sec"><h4>${ic('folder-open')}${t('startup')}</h4>
+    <div class="set-line"><span><b>${t('lastFolder')}</b><small>${t('lastFolderHint')}</small><small id="lastPath"></small></span>${segx('last')}</div>
   </section>
   <section class="set-sec"><h4>${ic('folder-tree')}${t('explorer')}</h4>
     <p class="set-p">${t('explorerText')}</p><p class="set-note">${t('explorerTip')}</p>
@@ -382,16 +408,18 @@ function openSettings(){return ui.modal({title:t('settings'),wide:true,buttons:[
   </section>
   <section class="set-sec"><h4>${ic('circle-help')}${t('help')}</h4>${[1,2,3,4].map(helpSec).join('')}</section>
   <section class="set-sec"><h4>${ic('info')}${t('about')}</h4>
-    <div class="about"><img src="img/logo.png" alt=""><div><b>APK Peek</b><small>${t('versionN',{v:APP_VERSION})}</small><small>${t('madeBy')}</small></div>
+    <div class="about"><img src="img/logo.png" alt=""><div><b>APK Peek</b><small>${t('versionN',{v:APP_VERSION})}</small></div>
       ${DESKTOP?`<button class="btn sm" id="setUpd">${ic('refresh-cw')}${t('checkUpd')}</button>`:''}</div>
     <div class="links"><a data-link="mailto:${EMAIL}">${ic('mail')}<span>${t('contact')}: <bdi dir="ltr">${EMAIL}</bdi></span></a>
       <a data-link="${REPO}">${ic('code-xml')}<span>${t('source')}</span></a></div>
     <p class="set-note">${t('license')} ${t('credits')}</p>
-  </section></div>`})}
+  </section></div>`,onOpen:showLastPath})}
+const showLastPath=()=>{const p=store.get('lastFolder',null);byId('lastPath').innerHTML=p?ltr(p):''};
 byId('mBody').addEventListener('click',(e)=>{
   const o=e.target.closest('[data-opt]');
   if(o){const key=o.dataset.opt,v=o.dataset.v;$$(`#mBody [data-opt="${key}"]`).forEach((x)=>x.classList.toggle('on',x===o));
     if(key==='lang'){store.set('lang',v);location.reload();return}
+    if(key==='last'){store.set('last',v);store.set('lastFolder',v==='on'&&st.src&&st.src.folder||null);showLastPath();return}
     if(key==='look')look.theme=v;else look.motion=v;store.set(key,v);applyLook();return}
   if(e.target.closest('#setUpd')){closeModal();updCheck(true);return}
   if(e.target.closest('#setRefresh')){invoke('refresh_explorer').then(()=>ui.toast(t('refreshed'),'success'));return}
@@ -421,11 +449,13 @@ function initTitleBar(){const W=TAURI.window&&TAURI.window.getCurrentWindow&&TAU
     e.preventDefault();if(e.detail===2)W.toggleMaximize();else W.startDragging()})}
 async function deskInit(){document.body.classList.add('desktop');
   try{initTitleBar()}catch(e){}
-  try{await TAURI.event.listen('open-items',(e)=>openPaths(e.payload||[],{openFirst:true}));
+  try{await TAURI.event.listen('scan-found',(e)=>onFound&&onFound(e.payload));
+    await TAURI.event.listen('open-items',(e)=>openPaths(e.payload||[],{openFirst:true}));
     await TAURI.event.listen('tauri://drag-enter',()=>document.body.classList.add('dragging'));
     await TAURI.event.listen('tauri://drag-leave',()=>document.body.classList.remove('dragging'));
     await TAURI.event.listen('tauri://drag-drop',(e)=>{document.body.classList.remove('dragging');const p=(e.payload&&e.payload.paths)||[];if(p.length)openPaths(p,{openFirst:true})})}catch(e){}
-  try{const items=await invoke('launch_items');if(items&&items.length)openPaths(items,{openFirst:true})}catch(e){}
+  try{const items=await invoke('launch_items'),last=remember()&&store.get('lastFolder',null);
+    if(items&&items.length)openPaths(items,{openFirst:true});else if(last)openPaths([last],{restore:true})}catch(e){}
   invoke('app_ready',{dark:isDark()}).catch(()=>{});lookReady=true;
   setTimeout(()=>updCheck(false),3000)}
 function init(){document.title='APK Peek';applyTexts();fillIcons();fillSort();showMain();

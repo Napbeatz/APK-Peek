@@ -135,6 +135,11 @@ body.dragging .drop-home{border-color:var(--acc);background:var(--sel)}
 @keyframes sk{to{background-position:-200% 0}}
 .empty{display:flex;flex-direction:column;align-items:center;gap:8px;color:var(--tx3);padding:60px 10px}
 .empty .ic{width:40px;height:40px;opacity:.6}
+.empty .btn .ic{width:16px;height:16px;opacity:1}
+/* Appears after a moment, so a quick folder doesn't flash it. */
+.scan{animation:fin .2s .15s backwards}
+.spin{width:34px;height:34px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--acc);animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
 
 /* list view */
 .list{display:flex;flex-direction:column;gap:2px}
@@ -259,6 +264,7 @@ body.dragging.has-items .drag-cover,body.dragging:not(.has-items) .drag-cover{di
 .set-line+.set-line{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .set-line>span{flex:1;min-width:130px}
 .set-line>span b{display:block;color:var(--tx);font-size:13.5px}
+#lastPath{display:block;overflow-wrap:anywhere}
 .set-line>span small{color:var(--tx3);font-size:12px}
 .set-p{margin:0 0 6px;color:var(--tx2);font-size:13px}
 .set-note{color:var(--tx3);font-size:12px;margin:6px 0 10px}

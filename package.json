@@ -1,6 +1,6 @@
 {
   "name": "apk-peek",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "APK Peek — app icons and details for Android packages on Windows",
   "license": "MIT",
@@ -14,7 +14,7 @@
   "devDependencies": {
     "@fontsource/ibm-plex-sans-arabic": "5.3.1",
     "@tauri-apps/cli": "2.13.1",
-    "lucide-static": "1.91.0",
-    "playwright-core": "1.66.0"
+    "lucide-static": "1.96.0",
+    "playwright-core": "1.66.1"
   }
 }

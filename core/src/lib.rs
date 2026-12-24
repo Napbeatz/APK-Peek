@@ -122,6 +122,50 @@ fn read_entry<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str, max: u64
     (out.len() as u64 <= max).then_some(out)
 }
 
+/// An uncompressed entry of the zip at `path`, as a file of its own.
+fn stored_entry<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str, path: &Path) -> Option<Section> {
+    let f = zip.by_name(name).ok()?;
+    if f.compression() != zip::CompressionMethod::Stored || f.encrypted() || f.compressed_size() != f.size() {
+        return None;
+    }
+    let (start, len) = (f.data_start()?, f.size());
+    Some(Section { file: File::open(path).ok()?, start, len, pos: 0 })
+}
+
+/// A byte range of a file, read as if it were a whole file.
+struct Section {
+    file: File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl Read for Section {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (buf.len() as u64).min(self.len.saturating_sub(self.pos)) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let at = self.start.checked_add(self.pos).ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.file.seek(SeekFrom::Start(at))?;
+        let n = self.file.read(&mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Section {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let to = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = to.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.pos)
+    }
+}
+
 pub struct Package {
     kind: Kind,
     base: Apk,
@@ -138,10 +182,16 @@ impl Package {
     pub fn open_path(path: &Path) -> Result<Package, Error> {
         let f = File::open(path)?;
         let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        Package::open(Box::new(BufReader::with_capacity(64 * 1024, f)), size)
+        Package::open_with(Box::new(BufReader::with_capacity(64 * 1024, f)), size, Some(path))
     }
 
-    pub fn open(mut src: Box<dyn Source>, file_size: u64) -> Result<Package, Error> {
+    pub fn open(src: Box<dyn Source>, file_size: u64) -> Result<Package, Error> {
+        Package::open_with(src, file_size, None)
+    }
+
+    /// `path`: where the source came from, so APKs stored uncompressed inside a
+    /// bundle are read in place instead of being copied whole into memory.
+    fn open_with(mut src: Box<dyn Source>, file_size: u64, path: Option<&Path>) -> Result<Package, Error> {
         let is_apk = zip::ZipArchive::new(Reopen::new(&mut src)?)
             .map_err(|_| Error::NotAPackage)?
             .index_for_name("AndroidManifest.xml")
@@ -189,8 +239,13 @@ impl Package {
             order.insert(0, b.clone());
         }
         for name in order {
-            let Some(bytes) = read_entry(&mut outer, &name, MAX_NESTED) else { continue };
-            let mut cur: Box<dyn Source> = Box::new(Cursor::new(bytes));
+            let mut cur: Box<dyn Source> = match path.and_then(|p| stored_entry(&mut outer, &name, p)) {
+                Some(section) => Box::new(BufReader::with_capacity(64 * 1024, section)),
+                None => match read_entry(&mut outer, &name, MAX_NESTED) {
+                    Some(bytes) => Box::new(Cursor::new(bytes)),
+                    None => continue,
+                },
+            };
             let signer = if base.is_none() { signer_of(&mut cur) } else { None };
             let _ = cur.seek(SeekFrom::Start(0));
             let Ok(mut apk) = Apk::open(cur) else { continue };

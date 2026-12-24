@@ -1,8 +1,8 @@
 [package]
 name = "apkpeek"
-version = "1.0.0"
+version = "1.1.0"
 description = "APK Peek - see app icons and details of Android packages on Windows"
-authors = ["Nabil Ahmed Ali Al-Turki"]
+authors = ["APK Peek"]
 license = "MIT"
 edition = "2024"
 

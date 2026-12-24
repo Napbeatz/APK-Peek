@@ -44,6 +44,13 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  ; The publisher name changed after 1.0.0: remove the settings key kept under the old one.
+  ReadRegStr $R8 HKCU "${UNINSTKEY}" "Publisher"
+  StrCmp $R8 "" +4
+  StrCmp $R8 "${MANUFACTURER}" +3
+    DeleteRegKey HKCU "Software\$R8\${PRODUCTNAME}"
+    DeleteRegKey /ifempty HKCU "Software\$R8"
+
   IfFileExists "$INSTDIR\apkpeek_shell.dll" 0 +3
     Delete /REBOOTOK "$INSTDIR\apkpeek_shell.old"
     Rename "$INSTDIR\apkpeek_shell.dll" "$INSTDIR\apkpeek_shell.old"

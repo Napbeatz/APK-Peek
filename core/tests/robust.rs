@@ -69,3 +69,32 @@ fn samples_and_their_mutations() {
         }
     }
 }
+
+/// A bundle reads the same whether its APK is stored (read in place) or compressed (unpacked first).
+#[test]
+fn stored_and_compressed_bundles_match() {
+    let Ok(dir) = std::env::var("APKPEEK_SAMPLES") else { return };
+    let Some(apk) = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "apk")) else { return };
+    let bytes = std::fs::read(&apk).unwrap();
+    let alone = apkpeek_core::Package::open_path(&apk).expect("opens").info();
+    for method in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
+        let path = std::env::temp_dir().join(format!("apkpeek-{}-{method:?}.apks", std::process::id()));
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+        z.start_file("toc.pb", opts).unwrap();
+        std::io::Write::write_all(&mut z, b"x").unwrap();
+        z.start_file("base.apk", opts).unwrap();
+        std::io::Write::write_all(&mut z, &bytes).unwrap();
+        z.finish().unwrap();
+        let mut pkg = apkpeek_core::Package::open_path(&path).expect("bundle opens");
+        let info = pkg.info();
+        assert_eq!((&info.package, info.version_code, &info.signer), (&alone.package, alone.version_code, &alone.signer));
+        assert!(pkg.icon(64).is_some());
+        drop(pkg);
+        // Cut short in the middle of the APK: must fail quietly.
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(bytes.len() as u64 / 2).unwrap();
+        assert!(apkpeek_core::Package::open_path(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+}
