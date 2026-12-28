@@ -27,6 +27,7 @@
 <div id="updBar" class="upd" hidden>
   <span class="upd-dot"></span><b id="updTitle"></b>
   <span class="grow"></span>
+  <button id="updNews" class="btn sm" data-t="updNews"></button>
   <button id="updNow" class="btn sm primary" data-t="updNow"></button>
   <button id="updLater" class="btn sm ghost" data-t="updLater"></button>
 </div>
@@ -35,7 +36,8 @@
   <div class="src"><span data-ic="folder"></span><b id="srcName"></b><span id="srcCount" class="muted"></span>
     <label class="tgl" id="deepWrap" hidden><input type="checkbox" id="deep"><span data-t="subfolders"></span></label></div>
   <div class="filters" id="filters" role="tablist"></div>
-  <span class="grow"></span>
+  <button id="btnClean" class="fchip clean-btn" data-tt="cleanTitle" hidden><span data-ic="trash-2"></span><span data-t="clean"></span><i></i></button>
+  <div class="bar-end">
   <label class="sel"><span data-ic="arrow-down-wide-narrow"></span><select id="sort" data-tt="sortBy"></select></label>
   <div class="segx" id="viewSeg">
     <button data-view="grid" data-tt="vGrid"><span data-ic="layout-grid"></span></button>
@@ -43,7 +45,9 @@
   </div>
   <button id="btnRename" class="btn sm" data-tt="rename"><span data-ic="text-cursor-input"></span><span data-t="rename"></span></button>
   <button id="btnExport" class="btn sm" data-tt="exportIcons"><span data-ic="images"></span><span data-t="exportIcons"></span></button>
+  <button id="btnRefresh" class="icon-btn sm" data-tt="refreshList"><span data-ic="refresh-cw"></span></button>
   <button id="btnClear" class="icon-btn sm" data-tt="closeAll"><span data-ic="x"></span></button>
+  </div>
 </div>
 <div id="progress" class="progress" hidden><i></i><span></span></div>
 

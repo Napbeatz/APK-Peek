@@ -12,8 +12,10 @@ mod sign;
 mod value;
 
 use std::fs::File;
+use std::cell::RefCell;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -23,8 +25,21 @@ use value::Value;
 
 /// Largest single entry we decompress (manifest, resource table, image).
 const MAX_ENTRY: u64 = 48 * 1024 * 1024;
-/// Largest nested APK we load from a bundle into memory.
-const MAX_NESTED: u64 = 1536 * 1024 * 1024;
+/// Largest compressed main APK of a bundle we unpack into memory: in the app, and inside Explorer.
+const MAX_BASE: u64 = 1536 * 1024 * 1024;
+const MAX_BASE_SHELL: u64 = 384 * 1024 * 1024;
+/// Memory for all the compressed split APKs of a bundle together.
+const MAX_SPLITS: u64 = 128 * 1024 * 1024;
+
+/// Permissions an app asks for on one of its services rather than in the
+/// permission list, though they are the most powerful ones.
+const SERVICE_PERMISSIONS: [&str; 5] = [
+    "android.permission.BIND_ACCESSIBILITY_SERVICE",
+    "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+    "android.permission.BIND_DEVICE_ADMIN",
+    "android.permission.BIND_VPN_SERVICE",
+    "android.permission.BIND_INPUT_METHOD",
+];
 
 pub trait Source: Read + Seek {}
 impl<T: Read + Seek> Source for T {}
@@ -122,39 +137,55 @@ fn read_entry<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str, max: u64
     (out.len() as u64 <= max).then_some(out)
 }
 
-/// An uncompressed entry of the zip at `path`, as a file of its own.
-fn stored_entry<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str, path: &Path) -> Option<Section> {
-    let f = zip.by_name(name).ok()?;
-    if f.compression() != zip::CompressionMethod::Stored || f.encrypted() || f.compressed_size() != f.size() {
-        return None;
-    }
-    let (start, len) = (f.data_start()?, f.size());
-    Some(Section { file: File::open(path).ok()?, start, len, pos: 0 })
-}
-
-/// A byte range of a file, read as if it were a whole file.
-struct Section {
-    file: File,
+/// One open file read from several places, each with its own position. A bundle
+/// and the APKs stored in it share the same file this way, so nothing is copied.
+#[derive(Clone)]
+struct Shared {
+    file: Rc<RefCell<Box<dyn Source>>>,
     start: u64,
     len: u64,
     pos: u64,
 }
 
-impl Read for Section {
+impl Shared {
+    fn new(mut src: Box<dyn Source>) -> std::io::Result<Shared> {
+        let len = src.seek(SeekFrom::End(0))?;
+        Ok(Shared { file: Rc::new(RefCell::new(src)), start: 0, len, pos: 0 })
+    }
+    /// A byte range of the file, read as if it were a whole file.
+    fn part(&self, start: u64, len: u64) -> Shared {
+        Shared { file: self.file.clone(), start, len, pos: 0 }
+    }
+    fn boxed(&self) -> Box<dyn Source> {
+        Box::new(BufReader::with_capacity(64 * 1024, Shared { pos: 0, ..self.clone() }))
+    }
+}
+
+/// An uncompressed entry of a bundle, read in place.
+fn stored_entry<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str, whole: &Shared) -> Option<Shared> {
+    let f = zip.by_name(name).ok()?;
+    if f.compression() != zip::CompressionMethod::Stored || f.encrypted() || f.compressed_size() != f.size() {
+        return None;
+    }
+    Some(whole.part(f.data_start()?, f.size()))
+}
+
+impl Read for Shared {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = (buf.len() as u64).min(self.len.saturating_sub(self.pos)) as usize;
         if n == 0 {
             return Ok(0);
         }
         let at = self.start.checked_add(self.pos).ok_or(std::io::ErrorKind::InvalidInput)?;
-        self.file.seek(SeekFrom::Start(at))?;
-        let n = self.file.read(&mut buf[..n])?;
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(at))?;
+        let n = file.read(&mut buf[..n])?;
         self.pos += n as u64;
         Ok(n)
     }
 }
 
-impl Seek for Section {
+impl Seek for Shared {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let to = match pos {
             SeekFrom::Start(n) => Some(n),
@@ -166,10 +197,38 @@ impl Seek for Section {
     }
 }
 
+/// The APKs of a bundle: at the top, or (Google's bundletool) under `splits/`,
+/// or one complete APK per device under `standalones/`.
+fn bundle_apks(names: &[String]) -> Vec<&String> {
+    let apk = |n: &&String| n.to_ascii_lowercase().ends_with(".apk");
+    let top: Vec<&String> = names.iter().filter(apk).filter(|n| !n.contains('/')).collect();
+    if !top.is_empty() {
+        return top;
+    }
+    let splits: Vec<&String> = names.iter().filter(apk).filter(|n| n.starts_with("splits/")).collect();
+    if !splits.is_empty() {
+        return splits;
+    }
+    names.iter().filter(apk).filter(|n| n.starts_with("standalones/")).take(1).collect()
+}
+
+/// `splits/base-arm64_v8a.apk` → `base-arm64_v8a`
+fn split_name(entry: &str) -> String {
+    let n = entry.rsplit('/').next().unwrap_or(entry);
+    n.get(..n.len().saturating_sub(4)).unwrap_or(n).to_string()
+}
+
+/// The CPU a split is for, from its name.
+fn split_abi(name: &str) -> Option<&'static str> {
+    [("arm64_v8a", "arm64-v8a"), ("armeabi_v7a", "armeabi-v7a"), ("x86_64", "x86_64"), ("x86", "x86"), ("armeabi", "armeabi")].into_iter().find(|(k, _)| name.replace('-', "_").contains(k)).map(|(_, v)| v)
+}
+
 pub struct Package {
     kind: Kind,
     base: Apk,
     splits: Vec<(String, Apk)>,
+    /// Splits too big to unpack: only their names are known.
+    unread: Vec<String>,
     manifest: axml::Element,
     /// icon.png that bundle formats keep next to the APKs.
     bundle_icon: Option<Vec<u8>>,
@@ -182,32 +241,34 @@ impl Package {
     pub fn open_path(path: &Path) -> Result<Package, Error> {
         let f = File::open(path)?;
         let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        Package::open_with(Box::new(BufReader::with_capacity(64 * 1024, f)), size, Some(path))
+        Package::open_with(Box::new(f), size, MAX_BASE)
     }
 
+    /// From a stream, as Explorer gives files.
     pub fn open(src: Box<dyn Source>, file_size: u64) -> Result<Package, Error> {
-        Package::open_with(src, file_size, None)
+        Package::open_with(src, file_size, MAX_BASE_SHELL)
     }
 
-    /// `path`: where the source came from, so APKs stored uncompressed inside a
-    /// bundle are read in place instead of being copied whole into memory.
-    fn open_with(mut src: Box<dyn Source>, file_size: u64, path: Option<&Path>) -> Result<Package, Error> {
-        let is_apk = zip::ZipArchive::new(Reopen::new(&mut src)?)
-            .map_err(|_| Error::NotAPackage)?
-            .index_for_name("AndroidManifest.xml")
-            .is_some();
-        if is_apk {
-            let signer = signer_of(&mut src);
-            src.seek(SeekFrom::Start(0))?;
-            let mut base = Apk::open(src)?;
+    /// From a file inside Explorer, which must stay small.
+    pub fn open_path_small(path: &Path) -> Result<Package, Error> {
+        let f = File::open(path)?;
+        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+        Package::open_with(Box::new(f), size, MAX_BASE_SHELL)
+    }
+
+    fn open_with(src: Box<dyn Source>, file_size: u64, max_base: u64) -> Result<Package, Error> {
+        let whole = Shared::new(src)?;
+        let mut outer = zip::ZipArchive::new(whole.boxed()).map_err(|_| Error::NotAPackage)?;
+        if outer.index_for_name("AndroidManifest.xml").is_some() {
+            let signer = signer_of(&mut whole.boxed());
+            let mut base = Apk::open(whole.boxed())?;
             let manifest = base.read("AndroidManifest.xml").and_then(|m| axml::parse(&m)).ok_or(Error::NotAPackage)?;
-            return Ok(Package { kind: Kind::Apk, base, splits: vec![], manifest, bundle_icon: None, bundle_meta: None, file_size, signer });
+            return Ok(Package { kind: Kind::Apk, base, splits: vec![], unread: vec![], manifest, bundle_icon: None, bundle_meta: None, file_size, signer });
         }
 
         // A bundle: a zip that holds the base APK and its split APKs.
-        let mut outer = zip::ZipArchive::new(Reopen::new(&mut src)?).map_err(|_| Error::NotAPackage)?;
         let names: Vec<String> = zip_names(&outer);
-        let apks: Vec<&String> = names.iter().filter(|n| n.to_ascii_lowercase().ends_with(".apk") && !n.contains('/')).collect();
+        let apks = bundle_apks(&names);
         if apks.is_empty() {
             return Err(Error::NotAPackage);
         }
@@ -224,7 +285,7 @@ impl Package {
         };
         let bundle_icon = ["icon.png", "icon.webp", "icon.jpg"].iter().find_map(|n| read_entry(&mut outer, n, 8 * 1024 * 1024));
 
-        let mut base_name: Option<String> = apks.iter().find(|n| n.eq_ignore_ascii_case("base.apk")).map(|s| s.to_string());
+        let mut base_name: Option<String> = apks.iter().find(|n| n.eq_ignore_ascii_case("base.apk") || n.ends_with("/base-master.apk")).map(|s| s.to_string());
         if base_name.is_none() {
             if let Some(pkg) = meta.as_ref().map(|m| m.package.clone()).filter(|p| !p.is_empty()) {
                 base_name = apks.iter().find(|n| n.trim_end_matches(".apk") == pkg).map(|s| s.to_string());
@@ -232,6 +293,7 @@ impl Package {
         }
         let mut base: Option<(Apk, axml::Element, Option<Signer>)> = None;
         let mut splits = Vec::new();
+        let (mut unread, mut room) = (Vec::new(), MAX_SPLITS);
         // Base first (by name), otherwise the first APK whose manifest is not a split.
         let mut order: Vec<String> = apks.iter().map(|s| s.to_string()).collect();
         if let Some(b) = &base_name {
@@ -239,12 +301,24 @@ impl Package {
             order.insert(0, b.clone());
         }
         for name in order {
-            let mut cur: Box<dyn Source> = match path.and_then(|p| stored_entry(&mut outer, &name, p)) {
-                Some(section) => Box::new(BufReader::with_capacity(64 * 1024, section)),
-                None => match read_entry(&mut outer, &name, MAX_NESTED) {
-                    Some(bytes) => Box::new(Cursor::new(bytes)),
-                    None => continue,
-                },
+            let mut cur: Box<dyn Source> = match stored_entry(&mut outer, &name, &whole) {
+                Some(part) => part.boxed(),
+                None => {
+                    // The main APK is always first; the splits share what is left.
+                    let max = if base.is_none() { max_base } else { room };
+                    match read_entry(&mut outer, &name, max) {
+                        Some(bytes) => {
+                            if base.is_some() {
+                                room -= bytes.len() as u64;
+                            }
+                            Box::new(Cursor::new(bytes))
+                        }
+                        None => {
+                            unread.push(split_name(&name));
+                            continue;
+                        }
+                    }
+                }
             };
             let signer = if base.is_none() { signer_of(&mut cur) } else { None };
             let _ = cur.seek(SeekFrom::Start(0));
@@ -253,11 +327,11 @@ impl Package {
             let is_split = man.as_ref().map(|m| m.attr(0, "split").is_some()).unwrap_or(true);
             match (&base, man) {
                 (None, Some(m)) if !is_split || base_name.as_deref() == Some(name.as_str()) => base = Some((apk, m, signer)),
-                _ => splits.push((name.trim_end_matches(".apk").to_string(), apk)),
+                _ => splits.push((split_name(&name), apk)),
             }
         }
         let (base, manifest, signer) = base.ok_or(Error::NotAPackage)?;
-        Ok(Package { kind, base, splits, manifest, bundle_icon, bundle_meta: meta, file_size, signer })
+        Ok(Package { kind, base, splits, unread, manifest, bundle_icon, bundle_meta: meta, file_size, signer })
     }
 
     fn app(&self) -> Option<&axml::Element> {
@@ -305,6 +379,13 @@ impl Package {
             .filter(|c| c.name.starts_with("uses-permission"))
             .filter_map(|c| c.attr(0x0101_0003, "name").and_then(|v| v.as_str()).map(String::from))
             .collect();
+        let mut all = Vec::new();
+        m.walk(&mut all);
+        for e in all.iter().filter(|e| e.name == "service" || e.name == "receiver") {
+            if let Some(p) = e.attr(0x0101_0006, "permission").and_then(|v| v.as_str()).filter(|p| SERVICE_PERMISSIONS.contains(p)) {
+                permissions.push(p.to_string());
+            }
+        }
         permissions.sort();
         permissions.dedup();
 
@@ -323,6 +404,11 @@ impl Package {
         add_abis(self.base.names());
         for (_, s) in &self.splits {
             add_abis(s.names());
+        }
+        for abi in self.unread.iter().filter_map(|n| split_abi(n)) {
+            if !abis.iter().any(|a| a == abi) {
+                abis.push(abi.to_string());
+            }
         }
         abis.sort();
 
@@ -347,7 +433,7 @@ impl Package {
             target_sdk: sdk.and_then(|s| s.attr(0x0101_0270, "targetSdkVersion")).and_then(|v| v.as_i64()).unwrap_or(0),
             permissions,
             abis,
-            splits: self.splits.iter().map(|(n, _)| n.clone()).collect(),
+            splits: self.splits.iter().map(|(n, _)| n).chain(&self.unread).cloned().collect(),
             signer: self.signer.clone(),
         }
     }
@@ -453,8 +539,12 @@ fn signer_of(src: &mut Box<dyn Source>) -> Option<Signer> {
     if v1.is_some() {
         schemes.insert(0, "v1".into());
     }
-    let der = cert.or(v1)?;
-    sign::from_cert(&der, schemes)
+    // Signed, even when the certificate itself cannot be read.
+    match cert.or(v1).and_then(|der| sign::from_cert(&der, schemes.clone())) {
+        Some(s) => Some(s),
+        None if !schemes.is_empty() => Some(Signer { schemes, ..Default::default() }),
+        None => None,
+    }
 }
 
 /// Borrows a source so a temporary zip reader can use it without taking ownership.

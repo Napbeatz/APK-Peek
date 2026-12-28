@@ -45,9 +45,11 @@ const mock = (demo) => {
           case 'inspect': await new Promise((r) => setTimeout(r, 15)); return JSON.parse(JSON.stringify(byPath[args.path]));
           case 'icon': return byPath[args.path].icon;
           case 'rename_file': return args.path.replace(/[^\\]+$/, args.name + args.path.match(/\.[^.]+$/)[0]);
-          case 'launch_items': return [];
-          case 'check_update': return null;
-          case 'export_icons': return { count: args.paths.length, failed: 0, folder: 'D:\\Icons' };
+          case 'launch_items': return (window.__launch || []).splice(0);
+          case 'rename_back': return null;
+          case 'recycle': return !(window.__nas && args.path.includes(window.__nas));
+          case 'check_update': if (window.__upd === 'fail') throw 'x'; return window.__upd || null;
+          case 'export_icon': if (window.__exp) await new Promise((r) => setTimeout(r, window.__exp)); return null;
           case 'save_icon': return 'D:\\Icons\\x.png';
           default: return null;
         }
@@ -81,7 +83,7 @@ async function page(lang, theme = 'dark') {
   await pg.waitForFunction((n) => document.querySelectorAll('#grid .tile').length === n && !document.querySelector('#grid .sk'), demo.items.length, { timeout: 10000 });
   check(true, `folder opened: ${demo.items.length} files read`);
   const filters = await pg.$$eval('#filters .fchip', (b) => Object.fromEntries(b.map((x) => [x.dataset.f, +x.querySelector('i').textContent])));
-  check(filters.dups === 4 && filters.older === 1 && filters.signer === 2 && filters.broken === 1, `duplicates ${filters.dups}, older ${filters.older}, other signer ${filters.signer}, unreadable ${filters.broken}`);
+  check(filters.dups === 2 && filters.older === 1 && filters.signer === 2 && filters.broken === 1, `duplicates ${filters.dups}, older ${filters.older}, other signer ${filters.signer}, unreadable ${filters.broken}`);
 
   await pg.click('#grid .tile:has-text("خزنتي") >> nth=0');
   await pg.waitForSelector('#panel .p-head h2');
@@ -102,7 +104,12 @@ async function page(lang, theme = 'dark') {
   await pg.fill('#q', '');
   await pg.dispatchEvent('#q', 'input');
 
-  // rename dialog
+  // rename dialog: with nothing selected it is for every app shown
+  await pg.keyboard.press('Escape'); await pg.click('#grid .tile:has-text("مصروفاتي") >> nth=0');
+  await pg.keyboard.press('F2'); await pg.waitForSelector('#renPv li');
+  check(await pg.$$eval('#renPv li', (l) => l.length) === 1 && (await pg.textContent('#btnRename')).includes('(1)'), 'one app selected: only that one is renamed');
+  await pg.keyboard.press('Escape'); await pg.click('#grid .tile.on', { modifiers: ['Control'] });
+  check((await pg.textContent('#btnRename')).includes('الكل'), 'nothing selected: the button says it is for all');
   await pg.click('#btnRename');
   await pg.waitForSelector('#renPv li');
   check(/_v\d+\.\d+\.\d+\.(apk|xapk|apks)/.test(await pg.textContent('#renPv')), 'rename preview uses the pattern');
@@ -118,7 +125,7 @@ async function page(lang, theme = 'dark') {
   await pg.waitForSelector('#expSize .chip.on');
   if (SHOTS) { await pg.waitForTimeout(400); await pg.screenshot({ path: join(SHOTS, 'export-ar.png') }); }
   await pg.click('#mBtns .btn.primary');
-  await pg.waitForFunction(() => window.__calls.some((c) => c[0] === 'export_icons'));
+  await pg.waitForFunction(() => window.__calls.some((c) => c[0] === 'export_icon'));
   check(true, 'export icons runs');
 
   // list view
@@ -143,6 +150,65 @@ async function page(lang, theme = 'dark') {
   const ids = await pg.$$eval('[id]', (els) => els.map((e) => e.id));
   check(new Set(ids).size === ids.length, 'element ids are unique');
   check(!errors.length, errors.length ? `console errors: ${errors.join(' | ')}` : 'no console errors');
+  await ctx.close();
+}
+
+// ---------------- opening more files, search, undo, cleaning up, updates
+{
+  const { pg, errors, ctx } = await page('ar');
+  const tiles = () => pg.$$eval('#grid .tile b', (b) => b.map((x) => x.textContent));
+  const calls = (n) => pg.evaluate((n) => window.__calls.filter((c) => c[0] === n).map((c) => c[1]), n);
+  const N = demo.items.length, noToasts = () => pg.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  const full = () => pg.waitForFunction((n) => document.querySelectorAll('#grid .tile').length === n && !document.querySelector('#grid .sk'), N);
+  await pg.evaluate((p) => { window.__launch = p; p.forEach(() => window.__on['open-items']({})); }, demo.items.slice(0, 3).map((i) => i.path));
+  await pg.waitForFunction(() => document.querySelectorAll('#grid .tile').length === 3 && !document.querySelector('#grid .sk'));
+  check((await pg.textContent('#srcName')) === '3 ملفات', 'files opened together from Explorer all show');
+  await pg.click('#btnFolder'); await full();
+  await pg.evaluate((p) => { window.__launch = [p]; window.__on['open-items']({}); }, demo.items[2].path);
+  await pg.waitForSelector('#panel h2'); check((await tiles()).length === N && (await pg.textContent('#panel h2')) === 'روابطي', 'a file opened from Explorer keeps the folder, and shows its details');
+
+  for (const [q, n] of [['مصروفاتى', 2], ['radar رادار', 1], ['٢.٤', 1], ['سجلاتى', 1]]) { await pg.fill('#q', q); check((await tiles()).length === n, `search: ${q}`); }
+  await pg.fill('#q', ''); await pg.keyboard.press('Escape'); await pg.keyboard.press('Escape');
+  await pg.click('#grid .tile >> nth=0'); await pg.click('#grid .tile >> nth=1', { modifiers: ['Control'] });
+  check((await pg.textContent('#btnExport')).includes('(2)'), 'the button counts the selection');
+  await pg.fill('#q', 'radar'); check(!(await pg.textContent('#btnExport')).includes('2'), 'what a search hides is not selected any more');
+  await pg.fill('#q', ''); const n1 = (await calls('list_packages')).length; await pg.locator('#q').blur(); await pg.keyboard.press('F5'); await full();
+  check((await calls('list_packages')).length === n1 + 1, 'F5 reads the folder again');
+
+  await pg.click('#grid .tile >> nth=0'); await pg.keyboard.press('Delete'); check((await tiles()).length === N - 1 && (await pg.textContent('.toast')).includes('باقية'), 'removing from the list says the file stays');
+  await pg.click('.toast button'); check((await tiles()).length === N, 'and can be undone'); await noToasts();
+
+  await pg.click('#grid .tile:has-text("رادار")'); await pg.click('#btnRename'); await pg.fill('#renPat', '{name} X');
+  const b = await pg.locator('#renPat').boundingBox(); await pg.mouse.move(b.x + 40, b.y + 10); await pg.mouse.down(); await pg.mouse.move(8, 500); await pg.mouse.up();
+  check(await pg.isVisible('#modal'), 'selecting text past the edge does not close the window');
+  await pg.mouse.click(8, 500); await pg.click('#btnRename'); check(await pg.inputValue('#renPat') === '{name} X', 'the name pattern is kept when the window closes');
+  await pg.keyboard.press('Enter'); await pg.waitForSelector('.toast.success'); check((await pg.textContent('#panel')).includes('رادار X.apk') || (await pg.textContent('#panel')).includes('Radar X.apk'), 'Enter renames');
+  await pg.keyboard.press('Control+z'); await pg.waitForFunction(() => window.__calls.some((c) => c[0] === 'rename_back')); check((await calls('rename_back'))[0].old.endsWith('radar.apk') && (await pg.textContent('#panel')).includes('radar.apk'), 'Ctrl+Z gives the old name back'); await noToasts();
+
+  check((await pg.textContent('#btnClean i')) === '1', 'only a copy with a better one from the same signer can be cleaned up');
+  await pg.click('#btnClean'); await pg.waitForSelector('#cleanList li'); if (SHOTS) { await pg.waitForTimeout(300); await pg.screenshot({ path: join(SHOTS, 'clean-ar.png') }); }
+  await pg.uncheck('#cleanList input'); check(await pg.isDisabled('#cleanGo'), 'nothing left to move: the button is off'); await pg.check('#cleanList input');
+  await pg.evaluate(() => { window.__nas = 'masrufati-old'; }); await pg.click('#cleanGo'); await pg.waitForFunction(() => document.querySelector('#mBody').textContent.includes('الشبكة')); check((await tiles()).length === N, 'no Recycle Bin: the file stays, and says why'); await pg.click('#mBtns .primary');
+  await pg.evaluate(() => { window.__nas = null; }); await pg.click('#btnClean'); await pg.click('#cleanGo'); await pg.waitForSelector('.toast.success');
+  const gone = (await calls('recycle')).at(-1); check((await tiles()).length === N - 1 && gone.path.endsWith('masrufati-old.apk') && gone.keep.endsWith('Masrufati_2.4.0.apk') && await pg.isHidden('#btnClean'), 'the older copy goes, the newest stays'); await noToasts();
+
+  const g = await pg.evaluate(() => { const mk = (o) => ({ id: nextId++, state: 'ok', package: 'p', kind: 'apk', versionCode: 5, modified: 1, abis: [], signer: { sha256: 'A' }, permissions: [], splits: [], file: 'f', path: 'f', ...o });
+    const run = (...l) => { const k = st.items; st.items = l; analyze(); const r = l.map((i) => (i.dup ? 'd' : '') + (i.older ? 'o' : '') + (i.otherCpu ? 'c' : '') + (i.better ? 'b' : '')).join(); st.items = k; analyze(); return r; };
+    return [run(mk({ abis: ['arm64-v8a'] }), mk({ abis: ['x86'] })), run(mk({ versionCode: 4, abis: ['x86'] }), mk({ abis: ['arm64-v8a'] })), run(mk({ versionCode: 4 }), mk({ signer: { sha256: 'B' } })), run(mk({ versionCode: 4, kind: 'xapk' }), mk({})), run(mk({}), mk({ modified: 2 }), mk({ versionCode: 3 }))]; });
+  check(g.join(' ') === 'c,c , o, o, db,d,ob', `same version for another CPU is not a duplicate; other signers and formats are never cleaned: ${g.join(' ')}`);
+
+  await pg.evaluate(() => { window.__exp = 60; }); await pg.keyboard.press('Escape'); await pg.keyboard.press('Escape'); await pg.click('#btnExport'); await pg.click('#mBtns .primary'); await pg.click('.busy .btn'); await pg.waitForSelector('.toast');
+  check((await pg.textContent('.toast')).includes('توقف') && (await calls('export_icon')).length < N, 'exporting shows progress and can be stopped'); await noToasts();
+
+  const upd = async () => { await pg.click('#btnSettings'); await pg.click('#setUpd'); await pg.waitForFunction(() => !document.querySelector('.busy') && !document.querySelector('#modal').hidden && !document.querySelector('.sets')); };
+  await upd(); check((await pg.textContent('#mTitle')).includes('أحدث'), 'update check: says when there is none'); await pg.click('#mBtns .primary');
+  await pg.click('#grid .tile >> nth=0'); await pg.keyboard.press('Escape'); check(await pg.isHidden('#panel'), 'Escape still closes the details afterwards');
+  await pg.evaluate(() => { window.__upd = { version: '9.9.9', notes: '# x\n\n## ✨ الجديد\n\n- **ميزة:** وصف <b>\n' }; }); await upd();
+  check((await pg.textContent('#mTitle')).includes('9.9.9') && (await pg.textContent('.md li')) === 'ميزة: وصف <b>' && await pg.isVisible('#updBar'), 'a new version opens in a window with what is new');
+  if (SHOTS_TMP) { await pg.waitForTimeout(300); await pg.screenshot({ path: join(SHOTS_TMP, 'update.png') }); } await pg.click('#mBtns .ghost');
+  const log = await pg.evaluate(() => { logErr('inspect', 'D:\\سري\\خطاب.apk: Access is denied. (os error 5)'); logErr('rename_file', 'failed:87'); logJs(new TypeError('bad "D:/سري" سارة')); return logRead().join('\n'); });
+  check(!/سري|سارة|خطاب|D:/.test(log) && log.includes('os error 5') && log.includes('failed:87'), 'the error log has no file names');
+  check(!errors.length, errors.join(' | ') || 'no console errors');
   await ctx.close();
 }
 

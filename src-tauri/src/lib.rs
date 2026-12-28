@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use apkpeek_core::{Info, Package};
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::window::Color;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, Window, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -230,8 +230,46 @@ fn rename_file(path: String, name: String) -> Result<String, String> {
     if to.exists() && !same_file {
         return Err("exists".into());
     }
-    std::fs::rename(&from, &to).map_err(|_| "failed".to_string())?;
+    std::fs::rename(&from, &to).map_err(|e| io_code(&e))?;
     Ok(to.to_string_lossy().into_owned())
+}
+
+/// Why Windows refused, as a word the interface explains.
+fn io_code(e: &std::io::Error) -> String {
+    match (e.raw_os_error(), e.kind()) {
+        (Some(32 | 33), _) => "inuse",
+        (_, std::io::ErrorKind::PermissionDenied) => "denied",
+        (_, std::io::ErrorKind::NotFound) => "notfound",
+        (Some(39 | 112), _) | (_, std::io::ErrorKind::StorageFull) => "full",
+        _ => return format!("failed:{}", e.raw_os_error().unwrap_or(0)),
+    }
+    .into()
+}
+
+/// Gives a renamed file its old name back.
+#[tauri::command]
+fn rename_back(path: String, old: String) -> Result<(), String> {
+    let (from, to) = (PathBuf::from(path), PathBuf::from(old));
+    if from.parent() != to.parent() || !is_package(&to) {
+        return Err("failed:0".into());
+    }
+    let same_file = to.to_string_lossy().to_lowercase() == from.to_string_lossy().to_lowercase();
+    if to.exists() && !same_file {
+        return Err("exists".into());
+    }
+    std::fs::rename(from, to).map_err(|e| io_code(&e))
+}
+
+/// Moves a package to the Recycle Bin. Never deletes for good: where there is no
+/// Recycle Bin (network drives) the file stays, and the answer is false.
+/// `keep` is the copy that makes this one unnecessary: it must still be there.
+#[tauri::command]
+async fn recycle(path: String, keep: String) -> Result<bool, String> {
+    blocking(move || {
+        let (p, k) = (Path::new(&path), Path::new(&keep));
+        p != k && is_package(p) && p.is_file() && k.is_file() && trash::delete(p).is_ok() && !p.exists()
+    })
+    .await
 }
 
 /// ICO with PNG images (Windows Vista and later read these).
@@ -253,7 +291,7 @@ fn ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 fn icon_file(path: &str, size: u32, format: &str) -> Result<Vec<u8>, String> {
-    let mut pkg = Package::open_path(Path::new(path)).map_err(err)?;
+    let mut pkg = Package::open_path(Path::new(path)).map_err(|_| "unreadable".to_string())?;
     if format == "ico" {
         let mut imgs = Vec::new();
         for s in [16, 24, 32, 48, 64, 128, 256] {
@@ -280,59 +318,38 @@ async fn save_icon(window: WebviewWindow, path: String, size: u32, format: Strin
     let Some(dest) = blocking(move || rx.recv().ok().flatten()).await?.and_then(|f| f.into_path().ok()) else { return Ok(None) };
     blocking(move || {
         let bytes = icon_file(&path, size, &format)?;
-        std::fs::write(&dest, bytes).map_err(|_| "failed".to_string())?;
+        std::fs::write(&dest, bytes).map_err(|e| io_code(&e))?;
         Ok(Some(dest.to_string_lossy().into_owned()))
     })
     .await?
 }
 
-#[derive(Serialize)]
-struct Exported {
-    count: usize,
-    failed: usize,
-    folder: String,
-}
-
-/// Saves the icons of many packages into one folder; `names` are the file names to use.
+/// Saves one package's icon in a folder, under a free name.
 #[tauri::command]
-async fn export_icons(window: WebviewWindow, paths: Vec<String>, names: Vec<String>, size: u32, format: String, title: String) -> Result<Option<Exported>, String> {
-    let Some(folder) = pick_folder(window, title, None).await else { return Ok(None) };
+async fn export_icon(path: String, folder: String, name: String, size: u32, format: String) -> Result<(), String> {
     blocking(move || {
         let ext = if format == "ico" { "ico" } else { "png" };
-        let (mut count, mut failed) = (0, 0);
-        for (i, p) in paths.iter().enumerate() {
-            let base = safe_name(names.get(i).map(String::as_str).unwrap_or("app"));
-            let mut dest = Path::new(&folder).join(format!("{base}.{ext}"));
-            let mut n = 2;
-            while dest.exists() {
-                dest = Path::new(&folder).join(format!("{base} ({n}).{ext}"));
-                n += 1;
-            }
-            match icon_file(p, size, &format).and_then(|b| std::fs::write(&dest, b).map_err(err)) {
-                Ok(()) => count += 1,
-                Err(_) => failed += 1,
-            }
+        let base = safe_name(&name);
+        let bytes = icon_file(&path, size, &format)?;
+        let mut dest = Path::new(&folder).join(format!("{base}.{ext}"));
+        let mut n = 2;
+        while dest.exists() {
+            dest = Path::new(&folder).join(format!("{base} ({n}).{ext}"));
+            n += 1;
         }
-        Some(Exported { count, failed, folder })
+        std::fs::write(&dest, bytes).map_err(|e| io_code(&e))
     })
-    .await
+    .await?
 }
 
+/// Opens a folder, or shows a file selected in its folder.
 #[tauri::command]
-fn show_in_folder(path: String) -> Result<(), String> {
+fn show_in_folder(app: AppHandle, path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
     if !p.exists() {
         return Err("notfound".into());
     }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn().map_err(err)?;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = p;
-    }
-    Ok(())
+    if p.is_dir() { app.opener().open_path(path, None::<&str>).map_err(err) } else { app.opener().reveal_item_in_dir(&p).map_err(err) }
 }
 
 #[tauri::command]
@@ -380,6 +397,83 @@ fn items_from_args(args: &[String], cwd: &Path) -> Vec<String> {
 #[tauri::command]
 fn launch_items(state: State<'_, LaunchItems>) -> Vec<String> {
     std::mem::take(&mut *state.0.lock().unwrap())
+}
+
+// ---------------------------------------------------------------- the window's place
+
+/// The size kept is the one from before it was maximized.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Place {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    max: bool,
+}
+#[derive(Default)]
+struct WinPlace(Mutex<Option<Place>>);
+
+fn place_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("window.json"))
+}
+
+fn place_now(w: &Window) -> Option<Place> {
+    let (o, z) = (w.outer_position().ok()?, w.inner_size().ok()?);
+    Some(Place { x: o.x, y: o.y, w: z.width, h: z.height, max: false })
+}
+
+/// No place saved, or its screen is gone: the window opens in the middle.
+fn place_apply(w: &WebviewWindow) {
+    let app = w.app_handle();
+    let saved: Option<Place> = place_file(app).and_then(|f| std::fs::read(f).ok()).and_then(|t| serde_json::from_slice(&t).ok());
+    let on_screen = |p: &Place| {
+        // The middle of the title bar must be reachable, to drag the window by it.
+        let (cx, cy) = (p.x + p.w as i32 / 2, p.y + 20);
+        w.available_monitors().unwrap_or_default().iter().any(|m| {
+            let (o, z) = (m.position(), m.size());
+            cx >= o.x && cx < o.x + z.width as i32 && cy >= o.y && cy < o.y + z.height as i32
+        })
+    };
+    let place = match saved.filter(|p| p.w >= 400 && p.h >= 300 && on_screen(p)) {
+        Some(p) => {
+            let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
+            let _ = w.set_size(PhysicalSize::new(p.w, p.h));
+            if p.max {
+                let _ = w.maximize();
+            }
+            Some(p)
+        }
+        None => place_now(&w.as_ref().window()),
+    };
+    *app.state::<WinPlace>().0.lock().unwrap() = place;
+}
+
+fn place_event(w: &Window, event: &WindowEvent) {
+    match event {
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) {
+                return;
+            }
+            // Ask the window first: the lock is not held while talking to it.
+            let max = w.is_maximized().unwrap_or(false);
+            let now = if max { None } else { place_now(w) };
+            let state = w.app_handle().state::<WinPlace>();
+            let mut last = state.0.lock().unwrap();
+            if let Some(p) = now {
+                *last = Some(p);
+            } else if let (true, Some(p)) = (max, last.as_mut()) {
+                p.max = true;
+            }
+        }
+        WindowEvent::Destroyed => {
+            let last = *w.app_handle().state::<WinPlace>().0.lock().unwrap();
+            if let (Some(p), Some(f)) = (last, place_file(w.app_handle())) {
+                let _ = f.parent().map(std::fs::create_dir_all);
+                let _ = std::fs::write(f, serde_json::to_vec(&p).unwrap_or_default());
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The page is ready: show the window now so it never flashes white.
@@ -464,7 +558,10 @@ pub fn run() {
             let items = items_from_args(&argv, Path::new(&cwd));
             if let Some(w) = app.get_webview_window("main") {
                 if !items.is_empty() {
-                    let _ = w.emit("open-items", items);
+                    // Explorer starts the app once per file. They wait here until the page takes them,
+                    // so none is lost while it is still loading.
+                    app.state::<LaunchItems>().0.lock().unwrap().extend(items);
+                    let _ = w.emit("open-items", ());
                 }
                 let _ = w.unminimize();
                 let _ = w.show();
@@ -476,9 +573,12 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(launch)
         .manage(PendingUpdate::default())
+        .manage(WinPlace::default())
+        .on_window_event(place_event)
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_background_color(Some(BG));
+                place_apply(&w);
                 show_later(w);
             }
             Ok(())
@@ -490,8 +590,10 @@ pub fn run() {
             pick_files,
             pick_folder,
             rename_file,
+            rename_back,
+            recycle,
             save_icon,
-            export_icons,
+            export_icon,
             show_in_folder,
             open_link,
             refresh_explorer,

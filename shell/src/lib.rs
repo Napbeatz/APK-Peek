@@ -95,7 +95,7 @@ impl Handler {
 
     fn open(&self) -> Result<Package> {
         if let Some(p) = self.path.get() {
-            return Package::open_path(&p).map_err(|_| E_FAIL.into());
+            return Package::open_path_small(&p).map_err(|_| E_FAIL.into());
         }
         let stream = self.stream.get().ok_or(windows::core::Error::from(E_UNEXPECTED))?;
         let size = {
@@ -322,8 +322,8 @@ impl IQueryInfo_Impl for Handler_Impl {
     }
 }
 
-fn android_name(sdk: i64) -> &'static str {
-    match sdk {
+fn android_name(sdk: i64) -> String {
+    let name = match sdk {
         ..=8 => "2.2",
         9..=10 => "2.3",
         11..=13 => "3",
@@ -348,8 +348,9 @@ fn android_name(sdk: i64) -> &'static str {
         34 => "14",
         35 => "15",
         36 => "16",
-        _ => "17",
-    }
+        n => return (n - 20).to_string(),
+    };
+    name.into()
 }
 
 fn to_task_mem(s: &str) -> Result<PWSTR> {

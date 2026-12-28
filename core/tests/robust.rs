@@ -98,3 +98,38 @@ fn stored_and_compressed_bundles_match() {
         std::fs::remove_file(&path).unwrap();
     }
 }
+
+/// Bundles made by Google's bundletool keep their APKs in a folder; a big
+/// compressed split is skipped, but its CPU is still reported.
+#[test]
+fn bundletool_layout_and_big_splits() {
+    let Ok(dir) = std::env::var("APKPEEK_SAMPLES") else { return };
+    let Some(apk) = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "apk")) else { return };
+    let bytes = std::fs::read(&apk).unwrap();
+    let alone = apkpeek_core::Package::open_path(&apk).unwrap().info();
+    let deflated = zip::write::SimpleFileOptions::default();
+    let stored = deflated.compression_method(zip::CompressionMethod::Stored);
+    for folder in ["splits/base-master.apk", "standalones/standalone-arm64_v8a.apk"] {
+        let mut out = Cursor::new(Vec::new());
+        let mut z = zip::ZipWriter::new(&mut out);
+        for (n, o, d) in [("toc.pb", deflated, &b"x"[..]), (folder, stored, &bytes), ("splits/base-riscv.txt", deflated, b"x")] {
+            z.start_file(n, o).unwrap();
+            std::io::Write::write_all(&mut z, d).unwrap();
+        }
+        if folder.starts_with("splits") {
+            z.start_file("splits/base-x86_64.apk", deflated).unwrap();
+            std::io::copy(&mut std::io::Read::take(std::io::repeat(0), 200 << 20), &mut z).unwrap();
+        }
+        z.finish().unwrap();
+        let data = out.into_inner();
+        let n = data.len() as u64;
+        let mut pkg = apkpeek_core::Package::open(Box::new(Cursor::new(data)), n).expect(folder);
+        let i = pkg.info();
+        assert_eq!((&i.package, &i.signer), (&alone.package, &alone.signer));
+        assert!(pkg.icon(64).is_some());
+        if folder.starts_with("splits") {
+            assert_eq!(i.splits, ["base-x86_64"]);
+            assert!(i.abis.iter().any(|a| a == "x86_64"));
+        }
+    }
+}
